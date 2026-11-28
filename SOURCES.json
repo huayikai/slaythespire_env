@@ -1,0 +1,25 @@
+{
+  "simulator": {
+    "repository": "https://github.com/bpblakely/sts_lightspeed",
+    "commit": "482b3ef29c93746ada7d6fd0fd16885d7cc30b1f",
+    "license": "sim/LICENSE.md"
+  },
+  "toolkit": {
+    "repository": "https://github.com/bpblakely/sts-lightspeed-toolkit",
+    "commit": "f46fed59175646254b284c27e677a9b32ca5b748",
+    "license": "LICENSE"
+  },
+  "dependencies": {
+    "nlohmann_json": {
+      "repository": "https://github.com/nlohmann/json",
+      "commit": "0b345b20c888f7dc8888485768e4bf9a6be29de0",
+      "vendored": "single_include, LICENSE.MIT and README.md"
+    },
+    "pybind11": {
+      "repository": "https://github.com/pybind/pybind11",
+      "tag": "v2.13.6",
+      "commit": "a2e59f0e7065404b44dfe92a28aca47ba1378dc4",
+      "vendored": "include, tools, CMakeLists.txt, pyproject.toml, README.rst and LICENSE"
+    }
+  }
+}

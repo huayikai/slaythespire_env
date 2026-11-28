@@ -1,0 +1,10 @@
+{
+  "modid": "stsrecorder",
+  "name": "sts-sim truth recorder",
+  "author_list": ["sts-sim"],
+  "description": "Appends RNG stream states, command counters and routed unseeded gameplay draws to CommunicationMod state messages.",
+  "version": "0.1.0",
+  "sts_version": "12-18-2022",
+  "mts_version": "3.18.1",
+  "dependencies": ["basemod", "CommunicationMod"]
+}

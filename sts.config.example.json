@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy to sts.config.json (git-ignored) and set your paths. Forward slashes. Steam folders are only read.",
+  "steam_game_dir": "C:/Program Files (x86)/Steam/steamapps/common/SlayTheSpire",
+  "steam_workshop_dir": "C:/Program Files (x86)/Steam/steamapps/workshop/content/646570",
+  "truth_dir": "C:/sts-playback"
+}

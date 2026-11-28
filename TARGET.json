@@ -1,0 +1,62 @@
+{
+  "target": "Slay the Spire (Steam, app 646570), desktop build V2.3.4 (2022-12-18)",
+  "pinned": "2026-10-31T17:17:22Z",
+  "jre": "bundled jre/ in the game folder: Java 1.8.0_144",
+  "truth_copy": "{truth}/game, {truth} = truth_dir in sts.config.json (copy of the Steam install, no saves/preferences; mods: BaseMod, CommunicationMod)",
+  "files": {
+    "desktop-1.0.jar": {
+      "path": "{truth}/game/desktop-1.0.jar",
+      "note": "game code; VERSION_NUM [V2.3.4] (12-18-2022), TRUE_VERSION_NUM 2022-12-18, class dates 2022-12-20",
+      "sha256": "cfad868ac8d65a88e71a0bf096fb09f78811e553effe0787c5309a655e081673",
+      "bytes": 365086855
+    },
+    "ModTheSpire": {
+      "path": "{truth}/game/ModTheSpire.jar",
+      "note": "from Steam Workshop item 1605060445 (classes dated 2023-01-23)",
+      "sha256": "541b5e8a875d2a404a5a6d54f4a6f814284b0cf71acb9245239d9c5ef50ea604",
+      "bytes": 10252951
+    },
+    "BaseMod": {
+      "path": "{truth}/game/mods/BaseMod.jar",
+      "note": "5.56.0, from Steam Workshop item 1605833019",
+      "sha256": "c3353c10e64c621b723e9fd7d0502dfa796f828b101b68513594a5f5ef83fbaf",
+      "bytes": 7659408
+    },
+    "CommunicationMod": {
+      "path": "vendor/dl/CommunicationMod.jar",
+      "note": "v1.2.1, GitHub ForgottenArbiter/CommunicationMod release (2022-01-17)",
+      "sha256": "12b99249eccfd5245ddb0b6b7575e1a1dfba0ce0ed6fad5bd5bbd4a303897ef5",
+      "bytes": 343522
+    },
+    "jre_java": {
+      "path": "{truth}/game/jre/bin/java.exe",
+      "note": "bundled JRE 1.8.0_144: java.util.Random, Collections.shuffle, HashMap order",
+      "sha256": "b4b477631cd2641763a29cfa7d051b7ea57820646c8587cb72b03552af4893e6",
+      "bytes": 206912
+    },
+    "jre_rt": {
+      "path": "{truth}/game/jre/lib/rt.jar",
+      "note": "bundled JRE 1.8.0_144 class library: java.util.Random, Collections.shuffle, HashMap order",
+      "sha256": "49b25e6b1265d2308c72fc26d72fe34a81f49ce54ffce3fb5db4d5097cbbea01",
+      "bytes": 63755091
+    },
+    "ecj": {
+      "path": "vendor/dl/ecj-3.26.0.jar",
+      "note": "Eclipse compiler 3.26.0 (last release that runs on Java 8), Maven Central org.eclipse.jdt:ecj, sha1 4837be609a3368a0f7e7cf0dc1bdbc7fe94993de matches Central; compiles our recorder mod",
+      "sha256": "ac0ba5876eaf7ebb47749a0d1be179c51f194b9dd0b875d1c09e1b530f5a2db5",
+      "bytes": 3133846
+    }
+  },
+  "vendor": {
+    "sts_lightspeed": {
+      "repo": "https://github.com/gamerpuppy/sts_lightspeed",
+      "commit": "7476a81954020087da31d41d16fddf475746ec2d",
+      "license": "MIT",
+      "submodules": {
+        "json": "0b345b20c888f7dc8888485768e4bf9a6be29de0",
+        "pybind11": "787d2c88cafa4d07fb38c9519c485a86323cfcf4"
+      }
+    }
+  },
+  "rule": "a comparison against truth refuses to run when any sha256 here differs from the files in use"
+}

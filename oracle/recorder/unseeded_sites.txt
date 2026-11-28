@@ -1,0 +1,8 @@
+# Unseeded gameplay MathUtils call sites (class.method:line), routed by the recorder mod to its seeded stream.
+com.megacrit.cardcrawl.cards.CardGroup.getRandomCard:565
+com.megacrit.cardcrawl.cards.CardGroup.getRandomCard:586
+com.megacrit.cardcrawl.cards.CardGroup.getRandomCard:624
+com.megacrit.cardcrawl.characters.AbstractPlayer.loseRandomRelics:2621
+com.megacrit.cardcrawl.dungeons.AbstractDungeon.transformCard:1092
+com.megacrit.cardcrawl.helpers.CardLibrary.getCurse:1099
+com.megacrit.cardcrawl.orbs.AbstractOrb.getRandomOrb:61
