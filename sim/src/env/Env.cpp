@@ -997,3 +997,75 @@ void Env::observe(float *out) const {
     for (int i = 0; i < bc.cards.exhaustPile.size() && i < MAX_PILE; ++i)
         putCard(out + OBS_EXHAUST + CARD_W * i, bc.cards.exhaustPile[i].id, bc.cards.exhaustPile[i].upgraded);
 }
+
+void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
+    std::fill_n(out, N_ACTIONS * ACTION_PREVIEW_W, 0.0f);
+    if (!inBattle || bc.inputState != InputState::PLAYER_NORMAL || done()) return;
+
+    const bool hasBoot = bc.player.hasRelicRuntime(RelicId::THE_BOOT);
+    for (int h = 0; h < bc.cards.cardsInHand && h < 10; ++h) {
+        const auto &card = bc.cards.hand[h];
+        switch (card.id) {
+            // One immediate hit with a fixed base. Later effects (e.g. Bash's Vulnerable) are excluded.
+            case CardId::STRIKE_RED:
+            case CardId::STRIKE_GREEN:
+            case CardId::STRIKE_BLUE:
+            case CardId::STRIKE_PURPLE:
+            case CardId::BASH:
+            case CardId::NEUTRALIZE:
+            case CardId::ANGER:
+            case CardId::BLUDGEON:
+            case CardId::CARNAGE:
+            case CardId::CLOTHESLINE:
+            case CardId::HEADBUTT:
+            case CardId::IRON_WAVE:
+            case CardId::POMMEL_STRIKE:
+            case CardId::UPPERCUT:
+                for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                    const int action = ACT_PLAY + 5 * h + t;
+                    if (!valid[action]) continue;
+                    const auto &monster = bc.monsters.arr[t];
+                    int loss = std::max(0, bc.calculateCardDamage(card, t, getBaseDamage(card.id, card.upgraded)) - monster.block);
+                    if (loss > 0 && hasBoot) loss = std::max(5, loss);
+                    if (monster.hasStatus<MonsterStatus::INVINCIBLE>())
+                        loss = std::min(loss, monster.getStatus<MonsterStatus::INVINCIBLE>());
+                    auto *preview = out + action * ACTION_PREVIEW_W;
+                    preview[0] = 1.0f;
+                    preview[1] = static_cast<float>(std::min(loss, monster.curHp));
+                    preview[2] = loss >= monster.curHp ? 1.0f : 0.0f;
+                    if (card.id == CardId::IRON_WAVE)
+                        preview[3] = static_cast<float>(bc.calculateCardBlock(card.upgraded ? 7 : 5));
+                }
+                break;
+            case CardId::DEFEND_RED:
+            case CardId::DEFEND_GREEN:
+            case CardId::DEFEND_BLUE:
+            case CardId::DEFEND_PURPLE: {
+                const int action = ACT_PLAY + 5 * h;
+                if (!valid[action]) break;
+                auto *preview = out + action * ACTION_PREVIEW_W;
+                preview[0] = 1.0f;
+                preview[3] = static_cast<float>(bc.calculateCardBlock(card.upgraded ? 8 : 5));
+                break;
+            }
+            default: break;
+        }
+    }
+
+    if (!valid[ACT_END_TURN]) return;
+    int incoming = 0;
+    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+        const auto &monster = bc.monsters.arr[t];
+        if (monster.isDeadOrEscaped()) continue;
+        const auto intent = getVisibleIntent(monster, bc);
+        if (intent == Intent::NONE || intent == Intent::UNKNOWN || intent == Intent::DEBUG) return;
+        if (intent <= Intent::ATTACK_DEFEND) {
+            const auto hit = monster.getMoveBaseDamage(bc);
+            incoming += monster.calculateDamageToPlayer(bc, hit.damage) * hit.attackCount;
+        }
+    }
+    // The visible attack numbers against current block, before any end-of-turn effects resolve.
+    auto *preview = out + ACT_END_TURN * ACTION_PREVIEW_W;
+    preview[0] = 1.0f;
+    preview[4] = static_cast<float>(std::max(0, incoming - bc.player.block));
+}

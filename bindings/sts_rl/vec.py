@@ -101,6 +101,10 @@ class StsVecEnv:
     def action_masks(self) -> np.ndarray:
         return self._out(self.native.mask)
 
+    def action_previews(self) -> np.ndarray:
+        """Public per-action features, shape (n, N_ACTIONS, ACTION_PREVIEW_W)."""
+        return self.native.action_previews()
+
     # ---------------------------------------------------------------- inspection
     def episode(self, i: int) -> dict:
         """Slot i's run so far (same fields as a finished run)."""

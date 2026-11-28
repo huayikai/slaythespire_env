@@ -190,6 +190,18 @@ struct VecEnv {
         seed.mutable_data()[i] = envs[i].episode.seed;
     }
 
+    py::array_t<float> actionPreviews() const {
+        py::array_t<float> out({n, N_ACTIONS, ACTION_PREVIEW_W});
+        auto *data = out.mutable_data();
+        const auto *valid = mask.data();
+        {
+            py::gil_scoped_release nogil;
+            for (int i = 0; i < n; ++i)
+                envs[i].actionPreviews(data + i * N_ACTIONS * ACTION_PREVIEW_W, valid + i * N_ACTIONS);
+        }
+        return out;
+    }
+
     void reset(const std::vector<std::uint64_t> &seeds) {
         if (static_cast<int>(seeds.size()) != n) throw std::invalid_argument("need one seed per env");
         for (int i = 0; i < n; ++i) {
@@ -267,6 +279,8 @@ PYBIND11_MODULE(sts_env, m) {
     m.attr("ACT_POTION") = ACT_POTION;
     m.attr("ACT_DISCARD") = ACT_DISCARD;
     m.attr("ACT_END_TURN") = ACT_END_TURN;
+    m.attr("ACTION_PREVIEW_VERSION") = ACTION_PREVIEW_VERSION;
+    m.attr("ACTION_PREVIEW_W") = ACTION_PREVIEW_W;
     m.attr("ACT_CHOOSE") = ACT_CHOOSE;
     m.attr("ACT_CONFIRM") = ACT_CONFIRM;
 
@@ -388,6 +402,13 @@ PYBIND11_MODULE(sts_env, m) {
         .def("is_valid", &Env::isValid)
         .def("observe", [](const Env &e) { py::array_t<float> o(std::vector<py::ssize_t>{OBS_SIZE}); e.observe(o.mutable_data()); return o; })
         .def("mask", [](const Env &e) { py::array_t<std::uint8_t> o(std::vector<py::ssize_t>{N_ACTIONS}); e.mask(o.mutable_data()); return o; })
+        .def("action_previews", [](const Env &e) {
+            std::array<std::uint8_t, N_ACTIONS> valid;
+            e.mask(valid.data());
+            py::array_t<float> out({N_ACTIONS, ACTION_PREVIEW_W});
+            e.actionPreviews(out.mutable_data(), valid.data());
+            return out;
+        })
         .def("clone", [](const Env &e) { return Env(e); })
         .def("episode", &episodeDict, "the run so far: episode log + current state")
         .def_readwrite("record", &Env::record)
@@ -405,6 +426,7 @@ PYBIND11_MODULE(sts_env, m) {
              py::arg("characters") = py::none(), py::arg("start_share") = 0.0, py::arg("start_max") = 0, py::arg("thin_share") = 0.0)
         .def("reset", &VecEnv::reset)
         .def("step", &VecEnv::step)
+        .def("action_previews", &VecEnv::actionPreviews)
         .def("pop_episodes", &VecEnv::popEpisodes)
         .def_readonly("obs", &VecEnv::obs)
         .def_readonly("final_obs", &VecEnv::finalObs)

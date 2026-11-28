@@ -21,6 +21,8 @@ namespace sts::env {
     constexpr int N_CHOICES = 64;
     constexpr int ACT_CONFIRM = ACT_CHOOSE + N_CHOICES;   // confirm a multi card select (combat hand select of many)
     constexpr int N_ACTIONS = ACT_CONFIRM + 1;
+    constexpr int ACTION_PREVIEW_VERSION = 1;
+    constexpr int ACTION_PREVIEW_W = 5; // available, direct enemy HP loss, HP depleted, card block, unblocked intent damage
 
     // Choice kinds (observation, choice block).
     enum class ChoiceKind : std::uint8_t {
@@ -144,6 +146,7 @@ namespace sts::env {
         [[nodiscard]] bool isValid(int action) const;
         bool step(int action);                            // false (state unchanged) if the action is not valid
         void observe(float *out) const;                   // OBS_SIZE floats
+        void actionPreviews(float *out, const std::uint8_t *valid) const;
 
         // The sim action a choice index stands for on the current out-of-combat screen (bits = -1: none).
         [[nodiscard]] search::GameAction choiceAction(int i) const;
