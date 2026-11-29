@@ -198,6 +198,39 @@ void check(int games, int asc, int control) {
     std::printf("clone: %ld clones; hidden-state perturbation: %ld states\n", clones, leakSteps);
 }
 
+void checkSeparateGoldRewards() {
+    constexpr int rewards[] = {17, 31};
+    for (int first = 0; first < 2; ++first) {
+        Env env;
+        env.reset(42, 0, true, CharacterClass::IRONCLAD);
+        env.gc.screenState = ScreenState::REWARDS;
+        env.gc.info.rewardsContainer = Rewards{};
+        for (int gold : rewards) env.gc.info.rewardsContainer.addGold(gold);
+
+        const int goldBefore = env.gc.gold;
+        Frame frame;
+        env.observe(frame.obs.data());
+        env.mask(frame.mask);
+        if (!frame.mask[ACT_CHOOSE] || !frame.mask[ACT_CHOOSE + 1]
+                || frame.obs[OBS_CHOICES + 1] != rewards[0]
+                || frame.obs[OBS_CHOICES + CHOICE_W + 1] != rewards[1]) {
+            fail("separate gold rewards: both amounts must be visible and selectable");
+            return;
+        }
+        if (!env.step(ACT_CHOOSE + first) || env.gc.gold != goldBefore + rewards[first]
+                || env.gc.info.rewardsContainer.goldRewardCount != 1
+                || env.gc.info.rewardsContainer.gold[0] != rewards[1 - first]) {
+            fail("separate gold rewards: selected action must collect only its displayed amount");
+            return;
+        }
+        if (!env.step(ACT_CHOOSE) || env.gc.gold != goldBefore + rewards[0] + rewards[1]) {
+            fail("separate gold rewards: remaining amount must still be collectable");
+            return;
+        }
+    }
+    std::puts("separate gold rewards: OK");
+}
+
 struct Stats { std::uint64_t steps = 0, games = 0, floors = 0, wins = 0; };
 
 void bench(int threads, double seconds, int asc) {

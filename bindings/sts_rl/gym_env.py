@@ -65,7 +65,7 @@ class StsGymEnv(gym.Env):
         term = bool(self.e.done)
         trunc = not term and self.max_steps > 0 and self.e.steps >= self.max_steps
         r = float(self.reward_config.compute(before[None], self._obs[None], np.array([self.e.won]),
-                                             np.array([self.e.lost]))[0])
+                                             np.array([self.e.lost]), np.array([action]))[0])
         info = {"action_mask": self.e.mask()}
         if term or trunc:
             ep = self.e.episode()

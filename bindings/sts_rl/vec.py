@@ -4,7 +4,7 @@ from typing import List, Optional
 import numpy as np
 
 from . import native
-from .rewards import RewardConfig
+from .rewards import REWARD_OBS_COLS, RewardConfig
 from .seeds import run_seed
 
 
@@ -70,14 +70,14 @@ class StsVecEnv:
         bad = ~v.mask[np.arange(self.n), actions].astype(bool)
         if bad.any():   # checked before stepping, so a caught error leaves every slot and its return unchanged
             raise ValueError(f"{int(bad.sum())} actions were not valid (slots {np.flatnonzero(bad)[:8].tolist()})")
-        before = v.obs[:, :NG].copy()
+        before = v.obs[:, :REWARD_OBS_COLS].copy()
         v.step(actions)
         term, trunc, won = v.terminated.astype(bool), v.truncated.astype(bool), v.won.astype(bool)
         ended = term | trunc
-        after = v.obs[:, :NG].copy()
+        after = v.obs[:, :REWARD_OBS_COLS].copy()
         if ended.any():
-            after[ended] = v.final_obs[ended, :NG]
-        reward = self.reward_config.compute(before, after, won, term & ~won)
+            after[ended] = v.final_obs[ended, :REWARD_OBS_COLS]
+        reward = self.reward_config.compute(before, after, won, term & ~won, actions)
         self._ret += reward
         self._len += 1
         self.total_steps += self.n

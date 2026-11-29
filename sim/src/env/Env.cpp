@@ -812,7 +812,7 @@ void Env::observe(float *out) const {
                 for (int i = 0; i < static_cast<int>(all.size()) && i < N_CHOICES; ++i) {
                     const auto &ga = all[i];
                     switch (ga.getRewardsActionType()) {
-                        case RT::GOLD: choice(i, ChoiceKind::GOLD, static_cast<float>(r.gold[goldSeen++])); break;
+                        case RT::GOLD: choice(i, ChoiceKind::GOLD, static_cast<float>(r.gold[ga.getIdx1()])); break;
                         case RT::CARD: {
                             if (ga.getIdx2() == 5) {   // +2 max hp in place of this reward's card
                                 choice(i, ChoiceKind::SINGING_BOWL, 0, 0, static_cast<float>(ga.getIdx1()));
