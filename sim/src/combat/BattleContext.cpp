@@ -19,6 +19,10 @@ void BattleContext::init(const GameContext &gc) {
 }
 
 void BattleContext::init(const GameContext &gc, MonsterEncounter encounterToInit) {
+    init(gc, encounterToInit, nullptr);
+}
+
+void BattleContext::init(const GameContext &gc, MonsterEncounter encounterToInit, const std::uint64_t *practiceSeed) {
     undefinedBehaviorEvoked = false;
     haveUsedDiscoveryAction = false;
     powersPlayedThisCombat = 0;
@@ -43,6 +47,16 @@ void BattleContext::init(const GameContext &gc, MonsterEncounter encounterToInit
     potionRng = gc.potionRng;
     collectionsRng = gc.collectionsRng;
     cardRng = gc.cardRng;
+    if (practiceSeed) {
+        seed = *practiceSeed;
+        aiRng = Random(seed);
+        monsterHpRng = Random(seed ^ 0xe220a8397b1dcdafULL);
+        shuffleRng = Random(seed ^ 0x6e789e6aa1b965f4ULL);
+        cardRandomRng = Random(seed ^ 0x06c45d188009454fULL);
+        cardRng = Random(seed ^ 0xf88bb8a8724c81ecULL);
+        potionRng = Random(seed ^ 0x1b39896a51a8749bULL);
+        collectionsRng = java::Random(seed ^ 0x53cb9f0c747ea2eaULL);
+    }
     watcher::initBattle(*this, gc);
 
     ascension = gc.ascension;
@@ -70,6 +84,8 @@ void BattleContext::init(const GameContext &gc, MonsterEncounter encounterToInit
     player.gold = gc.gold;
 
     monsters.init(*this, encounterToInit);
+    // The original misc stream selects the initial monster roster.
+    if (practiceSeed) miscRng = Random(seed ^ 0x2c829abe1f4532e1ULL);
     if (gc.map->burningEliteX == gc.curMapNodeX && gc.map->burningEliteY == gc.curMapNodeY) {
         monsters.applyEmeraldEliteBuff(*this, gc.map->burningEliteBuff, gc.act);
     }

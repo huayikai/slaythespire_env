@@ -132,6 +132,8 @@ std::vector<CardId> Env::randomStartCards(std::uint64_t seed, CharacterClass cha
 
 void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, CharacterClass character,
                 const std::vector<CardId> &startCards, bool startThin) {
+    practice = false;
+    combatStart.reset();
     gc = GameContext(character, seed, ascension);
     gc.setFinalActAvailable(finalActAvailable);
     for (const auto id : startCards) gc.deck.obtainRaw(Card(id));
@@ -170,6 +172,24 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     afterGameStep();
 }
 
+bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed) {
+    gc = snapshot;
+    bc = BattleContext();
+    bc.init(gc, gc.info.encounter, &seed);
+    if (bc.outcome != Outcome::UNDECIDED) return false;
+    inBattle = true;
+    practice = true;
+    practiceStartHp = snapshot.curHp;
+    steps = 0;
+    multiSel.clear();
+    qualityTurn = -1;
+    episode = Episode();
+    episode.seed = seed;
+    episode.character = gc.cc;
+    episode.ascension = gc.ascension;
+    return true;
+}
+
 void Env::afterGameStep() {
     if (!(gc.screenState == ScreenState::EVENT_SCREEN && gc.curEvent == Event::MATCH_AND_KEEP)) {
         matchFirst = -1;
@@ -188,6 +208,9 @@ void Env::afterGameStep() {
         bc = BattleContext();
         bc.init(gc);
         inBattle = true;
+        if (captureCombatStart && bc.outcome == Outcome::UNDECIDED) {
+            combatStart = std::make_shared<const GameContext>(gc);
+        }
         if (record && !episode.floors.empty()) {
             if (episode.floors.back().fought) {   // a second fight on the same floor (Colosseum): its own row
                 FloorEvent again = episode.floors.back();
@@ -211,6 +234,12 @@ void Env::afterBattleStep() {
         multiSel.clear();
     }
     const bool over = bc.outcome != Outcome::UNDECIDED;
+    if (practice && over) {
+        gc.curHp = std::max<int>(0, bc.player.curHp);
+        gc.outcome = bc.outcome == Outcome::PLAYER_VICTORY && !bc.smoked && gc.curHp > 0
+            ? GameOutcome::PLAYER_VICTORY : GameOutcome::PLAYER_LOSS;
+        return;
+    }
     if (record && over && !episode.floors.empty()) {
         auto &f = episode.floors.back();
         f.hpAfter = static_cast<std::int16_t>(bc.outcome == Outcome::PLAYER_LOSS ? 0 : bc.player.curHp);

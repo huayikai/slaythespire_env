@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <iterator>
+#include <deque>
+#include <random>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -163,6 +166,11 @@ struct VecEnv {
     py::array_t<std::int32_t> floor;
     py::array_t<std::uint64_t> seed;
     py::array_t<std::uint8_t> character;
+    py::array_t<std::uint8_t> practice;
+    int runSlots;
+    int poolCapacity = 0;
+    // Keep recent starts independently for each act and room tier.
+    std::array<std::deque<std::shared_ptr<const GameContext>>, 12> combatPool;
 
     // characters: None (all Ironclad), one character for every slot, or a list of n (any mix).
     VecEnv(int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &characters,
@@ -171,7 +179,7 @@ struct VecEnv {
           startShare(startShare), startMax(startMax), thinShare(thinShare),
           chars(n, CharacterClass::IRONCLAD), envs(n), nextSeed(n), finished(n), obs({n, OBS_SIZE}),
           finalObs({n, OBS_SIZE}), mask({n, N_ACTIONS}), terminated(shape1(n)), truncated(shape1(n)), won(shape1(n)),
-          floor(shape1(n)), seed(shape1(n)), character(shape1(n)) {
+          floor(shape1(n)), seed(shape1(n)), character(shape1(n)), practice(shape1(n)), runSlots(n) {
         if (py::isinstance<py::list>(characters) || py::isinstance<py::tuple>(characters)) {
             const auto seq = characters.cast<py::sequence>();
             if (static_cast<int>(seq.size()) != n) throw std::invalid_argument("need one character per env");
@@ -188,6 +196,57 @@ struct VecEnv {
         envs[i].mask(mask.mutable_data(i, 0));
         floor.mutable_data()[i] = envs[i].gc.floorNum;
         seed.mutable_data()[i] = envs[i].episode.seed;
+        practice.mutable_data()[i] = envs[i].practice;
+    }
+
+    void configurePractice(int fullRuns, int capacity) {
+        if (fullRuns < 1 || fullRuns >= n || capacity < 1 || !record ||
+            std::any_of(chars.begin(), chars.end(), [&](CharacterClass c) { return c != chars.front(); })) {
+            throw std::invalid_argument("practice needs full-run and practice slots, a positive pool capacity, recording and one character");
+        }
+        runSlots = fullRuns;
+        poolCapacity = capacity;
+        for (int i = 0; i < n; ++i) envs[i].captureCombatStart = i < runSlots;
+    }
+
+    int practicePoolSize() const {
+        int total = 0;
+        for (const auto &bucket : combatPool) total += static_cast<int>(bucket.size());
+        return total;
+    }
+
+    void collectCombatStarts() {
+        for (int i = 0; i < runSlots; ++i) {
+            auto snapshot = std::move(envs[i].combatStart);
+            if (!snapshot || snapshot->act < 1 || snapshot->act > 4) continue;
+            const int tier = snapshot->curRoom == Room::BOSS ? 2 : (snapshot->curRoom == Room::ELITE ? 1 : 0);
+            auto &bucket = combatPool[(snapshot->act - 1) * 3 + tier];
+            if (static_cast<int>(bucket.size()) == poolCapacity) bucket.pop_front();
+            bucket.push_back(std::move(snapshot));
+        }
+    }
+
+    bool startPractice(int i, std::uint64_t resetSeed) {
+        std::array<int, 12> weights{};
+        int total = 0;
+        for (std::size_t j = 0; j < combatPool.size(); ++j) {
+            if (!combatPool[j].empty()) {
+                weights[j] = (1 << (j % 3)) * (1 + static_cast<int>(j / 3));
+                total += weights[j];
+            }
+        }
+        if (!total) return false;
+        std::mt19937_64 rng(resetSeed ^ 0x0d202e62883b7ff1ULL);
+        int ticket = static_cast<int>(rng() % total);
+        for (std::size_t j = 0; j < weights.size(); ++j) {
+            if (ticket < weights[j]) {
+                const auto &bucket = combatPool[j];
+                const auto &snapshot = bucket[rng() % bucket.size()];
+                return envs[i].resetPractice(*snapshot, rng());
+            }
+            ticket -= weights[j];
+        }
+        return false;
     }
 
     py::array_t<float> actionPreviews() const {
@@ -204,6 +263,7 @@ struct VecEnv {
 
     void reset(const std::vector<std::uint64_t> &seeds) {
         if (static_cast<int>(seeds.size()) != n) throw std::invalid_argument("need one seed per env");
+        for (auto &bucket : combatPool) bucket.clear();
         for (int i = 0; i < n; ++i) {
             envs[i].reset(seeds[i], asc, finalAct, chars[i], Env::randomStartCards(seeds[i], chars[i], startShare, startMax),
                           Env::randomStartThin(seeds[i], startShare, thinShare));
@@ -235,13 +295,19 @@ struct VecEnv {
                     e.observe(finalObs.mutable_data(i, 0));
                     e.episode.truncated = cut;
                     if (record) finished[i].push_back(e);   // nothing to report without the log
-                    e.reset(nextSeed[i], asc, finalAct, chars[i], Env::randomStartCards(nextSeed[i], chars[i], startShare, startMax),
-                            Env::randomStartThin(nextSeed[i], startShare, thinShare));
+                    if (i < runSlots || !startPractice(i, nextSeed[i])) {
+                        auto snapshot = std::move(e.combatStart);
+                        e.reset(nextSeed[i], asc, finalAct, chars[i],
+                                Env::randomStartCards(nextSeed[i], chars[i], startShare, startMax),
+                                Env::randomStartThin(nextSeed[i], startShare, thinShare));
+                        if (snapshot) e.combatStart = std::move(snapshot);
+                    }
                     nextSeed[i] += n;
                 }
                 refresh(i);
             }
         }
+        if (poolCapacity) collectCombatStarts();
         return invalid;
     }
 
@@ -250,7 +316,21 @@ struct VecEnv {
         py::list out;
         for (int i = 0; i < n; ++i) {
             for (const auto &e : finished[i]) {
-                auto d = episodeDict(e);
+                py::dict d;
+                if (e.practice) {
+                    d["practice"] = true;
+                    d["seed"] = e.episode.seed;
+                    d["source_seed"] = e.gc.seed;
+                    d["won"] = e.won();
+                    d["truncated"] = e.episode.truncated;
+                    d["escaped"] = e.bc.smoked;
+                    d["act"] = e.gc.act;
+                    d["floor"] = e.gc.floorNum;
+                    d["room"] = roomStrings[static_cast<int>(e.gc.curRoom)];
+                    d["hp_lost"] = e.practiceStartHp - std::max<int>(0, e.bc.player.curHp);
+                } else {
+                    d = episodeDict(e);
+                }
                 d["slot"] = i;
                 out.append(d);
             }
@@ -428,6 +508,9 @@ PYBIND11_MODULE(sts_env, m) {
         .def("step", &VecEnv::step)
         .def("action_previews", &VecEnv::actionPreviews)
         .def("pop_episodes", &VecEnv::popEpisodes)
+        .def("configure_practice", &VecEnv::configurePractice)
+        .def_property_readonly("practice_pool_size", &VecEnv::practicePoolSize)
+        .def_readonly("practice", &VecEnv::practice)
         .def_readonly("obs", &VecEnv::obs)
         .def_readonly("final_obs", &VecEnv::finalObs)
         .def_readonly("mask", &VecEnv::mask)

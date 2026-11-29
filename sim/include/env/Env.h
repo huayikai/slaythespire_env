@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "combat/BattleContext.h"
@@ -129,6 +130,12 @@ namespace sts::env {
 
         bool record = true;                   // keep the episode log (false: nothing is logged, actions included)
         Episode episode;
+
+        bool captureCombatStart = false;
+        std::shared_ptr<const GameContext> combatStart;
+        bool practice = false;
+        int practiceStartHp = 0;
+        bool resetPractice(const GameContext &snapshot, std::uint64_t seed);
 
         void reset(std::uint64_t seed, int ascension, bool finalActAvailable = true,
                    CharacterClass character = CharacterClass::IRONCLAD, const std::vector<CardId> &startCards = {},

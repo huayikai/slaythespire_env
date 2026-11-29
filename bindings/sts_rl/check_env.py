@@ -16,6 +16,7 @@ import numpy as np
 
 sys.path.insert(0, os.environ.get("STS_ENV_BUILD", str(Path(__file__).resolve().parents[2] / "build" / "core" / "Release")))
 import sts_env  # noqa: E402
+from .vec import StsVecEnv  # noqa: E402
 
 BASE_SEED = 0x5157534D32   # fixed seed list: BASE_SEED + i
 
@@ -42,6 +43,76 @@ def run_vec(n: int, steps: int, asc: int, threads: int, characters=None):
         finals.append({i: (v.final_obs[i].copy(), bool(v.won[i]), int(v.seed[i])) for i in np.flatnonzero(dones[-1])})
         eps.extend(v.pop_episodes())
     return obs, acts, dones, finals, eps
+
+
+def check_practice():
+    settings = dict(n=4, max_steps=64, copy=True)
+    mixed = StsVecEnv(**settings, threads=1, practice_slots=2, practice_pool_capacity=8)
+    parallel = StsVecEnv(**settings, threads=4, practice_slots=2, practice_pool_capacity=8)
+    full = StsVecEnv(**settings, threads=1)
+    obs, info = mixed.reset(seed=42)
+    parallel.reset(seed=42)
+    _, full_info = full.reset(seed=42)
+    rng = np.random.default_rng(123)
+    starts, practices, hands = {}, {}, {}
+    practice_seeds = set()
+    completed = 0
+
+    def block(state, name):
+        offset, rows, width = sts_env.OBS_LAYOUT[name]
+        return state[offset:offset + rows * width].reshape(rows, width)
+
+    for _ in range(800):
+        before, mask = obs, mixed.practice_mask()
+        seeds = mixed.native.seed.copy()
+        actions = pick(info["mask"], rng)
+        obs, reward, term, trunc, info = mixed.step(actions)
+        other_obs, other_reward, other_term, other_trunc, other_info = parallel.step(actions)
+        for x, y in ((obs, other_obs), (reward, other_reward), (term, other_term), (trunc, other_trunc)):
+            np.testing.assert_array_equal(x, y)
+        assert info["episodes"] == other_info["episodes"]
+
+        full_actions = full_info["mask"].argmax(axis=1)
+        full_actions[:2] = actions[:2]
+        full_obs, full_reward, _, _, full_info = full.step(full_actions)
+        np.testing.assert_array_equal(obs[:2], full_obs[:2])
+        np.testing.assert_array_equal(reward[:2], full_reward[:2])
+        assert not mixed.practice_mask()[:2].any()
+
+        ended = term | trunc
+        after = np.where(ended[:, None], info["final_obs"], obs)
+        for i in range(2):
+            if after[i, 7] and (not before[i, 7] or after[i, 3] != before[i, 3]):
+                starts[(int(seeds[i]), after[i, 3], after[i, 8])] = after[i]
+        for i in np.flatnonzero(mixed.practice_mask() & ended):
+            practices[int(mixed.native.seed[i])] = obs[i]
+        for ep in info["episodes"]:
+            if not ep.get("practice"):
+                continue
+            i, seed = ep["slot"], ep["seed"]
+            assert i >= 2 and mask[i] and seed not in practice_seeds and seed != ep["source_seed"]
+            practice_seeds.add(seed)
+            entry = practices.pop(seed)
+            key = (ep["source_seed"], entry[3], entry[8])
+            source = starts[key]
+            resource_cols = [0, 1, 2, 3, 4, 8, *range(12, 22)]
+            np.testing.assert_array_equal(entry[resource_cols], source[resource_cols])
+            np.testing.assert_array_equal(block(entry, "deck"), block(source, "deck"))
+            np.testing.assert_array_equal(block(entry, "relics")[:, 0], block(source, "relics")[:, 0])
+            np.testing.assert_array_equal(block(entry, "monsters")[:, 0], block(source, "monsters")[:, 0])
+            hands.setdefault(key, set()).add(tuple(block(entry, "hand")[:, 0]))
+            assert term[i] != trunc[i]
+            assert after[i, 3] == entry[3]   # no progression to the next fight or floor
+            if term[i]:
+                completed += 1
+                hp_loss = max(before[i, 0] - max(after[i, 0], 0), 0) / before[i, 1]
+                np.testing.assert_allclose(reward[i], (1 if ep["won"] else -1) - hp_loss, rtol=1e-6)
+
+    assert 0 < mixed.native.practice_pool_size <= 12 * 8
+    assert completed and any(len(orders) > 1 for orders in hands.values())
+    mixed.reset(seed=42)
+    assert mixed.native.practice_pool_size == 0 and not mixed.practice_mask().any()
+    print(f"combat practice: {completed} terminal fights, fresh seeds and hands, producer and thread parity")
 
 
 def main() -> int:
@@ -131,7 +202,6 @@ def main() -> int:
                 seed += 8
                 e.reset(seed, asc, True, chars[i])
     print(f"mixed batch == alone for {', '.join(sorted(set(chars)))}")
-
     # throughput from Python, policy included
     for threads in (1, 8, 16):
         nn = 256 if threads > 1 else 64

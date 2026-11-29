@@ -4,7 +4,7 @@ from typing import List, Optional
 import numpy as np
 
 from . import native
-from .rewards import REWARD_OBS_COLS, RewardConfig
+from .rewards import G_HP, G_MAX_HP, REWARD_OBS_COLS, RewardConfig, combat_hp_lost
 from .seeds import run_seed
 
 
@@ -31,12 +31,15 @@ class StsVecEnv:
       removed (``start_thin`` in the run; the archive does not keep them either).
     - characters: "ironclad" (default), one name for every slot, or a list of n names (any mix). A slot
       keeps its character across its resets; ``self.characters`` / the observation's class block say which.
+    - practice_slots: use the last slots for single fights from full-run starts once the pool is populated.
+      Requires a single character and recording. Practice reports are tagged with ``"practice": True``.
     """
 
     def __init__(self, n: int = 64, ascension: int = 0, threads: Optional[int] = None, max_steps: int = 0,
                  reward: Optional[RewardConfig] = None, final_act: bool = True, record: bool = True,
                  stats=None, archive=None, copy: bool = True, characters="ironclad", start_share: float = 0.0,
-                 start_max: int = 0, thin_share: float = 0.0):
+                 start_max: int = 0, thin_share: float = 0.0, practice_slots: int = 0,
+                 practice_pool_capacity: int = 128):
         if not 0 <= ascension <= 20:
             raise ValueError("ascension 0 to 20")
         if not record and (stats is not None or archive is not None):
@@ -51,6 +54,13 @@ class StsVecEnv:
         if len(chars) != n:
             raise ValueError("characters: one name, or one per env")
         self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars), start_share, start_max, thin_share)
+        self.practice_slots = practice_slots
+        if practice_slots:
+            if not hasattr(self.native, "configure_practice"):
+                raise RuntimeError("Combat practice requires rebuilding the updated slaythespire_env")
+            if not 0 < practice_slots < n:
+                raise ValueError("practice_slots must leave at least one full-run slot")
+            self.native.configure_practice(n - practice_slots, practice_pool_capacity)
         self.characters = [native.CHARACTERS[c] for c in self.native.character]
         self._ret = np.zeros(n, np.float64)
         self._len = np.zeros(n, np.int64)
@@ -64,6 +74,9 @@ class StsVecEnv:
         self._len[:] = 0
         return self._out(self.native.obs), {"mask": self._out(self.native.mask)}
 
+    def practice_mask(self) -> np.ndarray:
+        return self.native.practice.astype(bool)
+
     def step(self, actions):
         v = self.native
         actions = np.asarray(actions, dtype=np.int32)
@@ -71,6 +84,7 @@ class StsVecEnv:
         if bad.any():   # checked before stepping, so a caught error leaves every slot and its return unchanged
             raise ValueError(f"{int(bad.sum())} actions were not valid (slots {np.flatnonzero(bad)[:8].tolist()})")
         before = v.obs[:, :REWARD_OBS_COLS].copy()
+        practice = self.practice_mask() if self.practice_slots else None
         v.step(actions)
         term, trunc, won = v.terminated.astype(bool), v.truncated.astype(bool), v.won.astype(bool)
         ended = term | trunc
@@ -78,6 +92,12 @@ class StsVecEnv:
         if ended.any():
             after[ended] = v.final_obs[ended, :REWARD_OBS_COLS]
         reward = self.reward_config.compute(before, after, won, term & ~won, actions)
+        if practice is not None and practice.any():
+            b, a = before[practice], after[practice]
+            hp_loss = combat_hp_lost(b, a[:, G_HP])
+            damage = (self.reward_config.combat_hp_loss * hp_loss if self.reward_config.combat_hp_loss
+                      else hp_loss / np.maximum(b[:, G_MAX_HP], 1))
+            reward[practice] = won[practice].astype(np.float32) - (term & ~won)[practice] - damage
         self._ret += reward
         self._len += 1
         self.total_steps += self.n
@@ -90,11 +110,13 @@ class StsVecEnv:
                 ep["length"] = int(self._len[i])
                 self._ret[i] = 0
                 self._len[i] = 0
+                if ep.get("practice"):
+                    continue
                 if self.stats is not None:
                     self.stats.add(ep)
                 if self.archive is not None and "start_cards" not in ep and "start_thin" not in ep:   # not real games: nothing to play back
                     self.archive.add(ep)
-            self.total_episodes += len(episodes)
+            self.total_episodes += sum(not ep.get("practice") for ep in episodes)
         info = {"mask": self._out(v.mask), "final_obs": self._out(v.final_obs), "episodes": episodes}
         return self._out(v.obs), reward, term, trunc, info
 

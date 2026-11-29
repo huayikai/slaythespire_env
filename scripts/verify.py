@@ -34,6 +34,7 @@ def main():
         ("leak_negative_controls", [str(native), "control", "10", "IRONCLAD"]),
         ("python_batch_parity", [sys.executable, "-m", "sts_rl.check_env", "--n", str(args.batch_envs),
                                 "--steps", str(args.batch_steps)]),
+        ("combat_practice", [sys.executable, "-c", "from sts_rl.check_env import check_practice; check_practice()"]),
         ("command_conversion", [sys.executable, "-m", "verify.env_replay", "--test", "2",
                                 "--out-dir", str(output / "env_conversion")]),
     ]
