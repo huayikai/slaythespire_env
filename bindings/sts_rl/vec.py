@@ -4,11 +4,28 @@ from typing import List, Optional
 import numpy as np
 
 from . import native
-from .rewards import G_HP, G_MAX_HP, REWARD_OBS_COLS, RewardConfig, combat_hp_lost
+from .rewards import G_HP, G_MAX_HP, G_ROOM, REWARD_OBS_COLS, ROOM_BOSS, RewardConfig, combat_hp_lost
 from .seeds import run_seed
 
 
 NG = 16   # global observation columns the rewards read (sts_rl.rewards)
+SLIME_BOSS = native.MONSTER_NAMES.index("SLIME_BOSS") + 1
+SPLIT_SLIMES = [i + 1 for i, name in enumerate(native.MONSTER_NAMES)
+                if name.startswith(("ACID_SLIME_", "SPIKE_SLIME_"))]
+
+
+def boss_damage_fraction(initial, final):
+    # Monster slots are stable for the encounter. Ignore new summons and replacement monsters.
+    maximum = initial[..., 2]
+    original = (initial[..., 0] != 0) & (initial[..., 0] == final[..., 0])
+    hp = np.where(final[..., 4] == 0, np.maximum(final[..., 1], 0), 0)
+    remaining = np.where(original, np.minimum(hp, maximum), 0).sum(axis=1)
+    # Slime Boss's descendants are part of the encounter, unlike summoned minions.
+    slime_boss = (initial[..., 0] == SLIME_BOSS).any(axis=1)
+    remaining += slime_boss * np.where(np.isin(final[..., 0], SPLIT_SLIMES), hp, 0).sum(axis=1)
+    total = maximum.sum(axis=1)
+    return np.clip(total - remaining, 0, total) / np.maximum(total, 1)
+
 
 class StsVecEnv:
     """n runs stepped together in C++ (OpenMP); results do not depend on ``threads``.
@@ -33,13 +50,18 @@ class StsVecEnv:
       keeps its character across its resets; ``self.characters`` / the observation's class block say which.
     - practice_slots: use the last slots for single fights from full-run starts once the pool is populated.
       Requires a single character and recording. Practice reports are tagged with ``"practice": True``.
+    - practice_boss_fraction / practice_act_weights: opt into stratified practice sampling.
+    - practice_boss_damage_coef: partial credit for damage on a lost Boss practice fight.
+    - practice_hp_loss_coef: override the per-HP charge on practice fights (0 disables it).
     """
 
     def __init__(self, n: int = 64, ascension: int = 0, threads: Optional[int] = None, max_steps: int = 0,
                  reward: Optional[RewardConfig] = None, final_act: bool = True, record: bool = True,
                  stats=None, archive=None, copy: bool = True, characters="ironclad", start_share: float = 0.0,
                  start_max: int = 0, thin_share: float = 0.0, practice_slots: int = 0,
-                 practice_pool_capacity: int = 128):
+                 practice_pool_capacity: int = 128, practice_boss_fraction: Optional[float] = None,
+                 practice_act_weights=(1.0, 1.0, 1.0, 1.0), practice_boss_damage_coef: float = 0.0,
+                 practice_hp_loss_coef: Optional[float] = None):
         if not 0 <= ascension <= 20:
             raise ValueError("ascension 0 to 20")
         if not record and (stats is not None or archive is not None):
@@ -55,12 +77,26 @@ class StsVecEnv:
             raise ValueError("characters: one name, or one per env")
         self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars), start_share, start_max, thin_share)
         self.practice_slots = practice_slots
+        self.practice_boss_damage_coef = practice_boss_damage_coef
+        self.practice_hp_loss_coef = practice_hp_loss_coef
+        self._practice_monsters = None
+        if not 0 <= practice_boss_damage_coef <= 1:
+            raise ValueError("practice_boss_damage_coef must be in [0, 1]")
+        if practice_hp_loss_coef is not None and (not np.isfinite(practice_hp_loss_coef) or practice_hp_loss_coef < 0):
+            raise ValueError("practice_hp_loss_coef must be finite and nonnegative")
         if practice_slots:
             if not hasattr(self.native, "configure_practice"):
                 raise RuntimeError("Combat practice requires rebuilding the updated slaythespire_env")
             if not 0 < practice_slots < n:
                 raise ValueError("practice_slots must leave at least one full-run slot")
             self.native.configure_practice(n - practice_slots, practice_pool_capacity)
+            if practice_boss_fraction is not None:
+                if not hasattr(self.native, "configure_practice_sampling"):
+                    raise RuntimeError("Stratified combat practice requires rebuilding slaythespire_env")
+                self.native.configure_practice_sampling(practice_boss_fraction, practice_act_weights)
+            if practice_boss_damage_coef:
+                _, rows, width = native.OBS_LAYOUT["monsters"]
+                self._practice_monsters = np.zeros((n, rows, width), dtype=np.float32)
         self.characters = [native.CHARACTERS[c] for c in self.native.character]
         self._ret = np.zeros(n, np.float64)
         self._len = np.zeros(n, np.int64)
@@ -72,6 +108,8 @@ class StsVecEnv:
         self.native.reset([run_seed(seed, i) for i in range(self.n)])
         self._ret[:] = 0
         self._len[:] = 0
+        if self._practice_monsters is not None:
+            self._practice_monsters.fill(0)
         return self._out(self.native.obs), {"mask": self._out(self.native.mask)}
 
     def practice_mask(self) -> np.ndarray:
@@ -95,9 +133,24 @@ class StsVecEnv:
         if practice is not None and practice.any():
             b, a = before[practice], after[practice]
             hp_loss = combat_hp_lost(b, a[:, G_HP])
-            damage = (self.reward_config.combat_hp_loss * hp_loss if self.reward_config.combat_hp_loss
-                      else hp_loss / np.maximum(b[:, G_MAX_HP], 1))
+            coef = self.practice_hp_loss_coef
+            if coef is None:
+                coef = self.reward_config.combat_hp_loss
+                damage = coef * hp_loss if coef else hp_loss / np.maximum(b[:, G_MAX_HP], 1)
+            else:
+                damage = coef * hp_loss
             reward[practice] = won[practice].astype(np.float32) - (term & ~won)[practice] - damage
+        if self._practice_monsters is not None:
+            offset, rows, width = native.OBS_LAYOUT["monsters"]
+            cols = slice(offset, offset + rows * width)
+            lost_boss = practice & term & ~won & (before[:, G_ROOM] == ROOM_BOSS)
+            if lost_boss.any():
+                final = v.final_obs[lost_boss, cols].reshape(-1, rows, width)
+                reward[lost_boss] += self.practice_boss_damage_coef * boss_damage_fraction(
+                    self._practice_monsters[lost_boss], final)
+            starts = ended & self.practice_mask()
+            if starts.any():
+                self._practice_monsters[starts] = v.obs[starts, cols].reshape(-1, rows, width)
         self._ret += reward
         self._len += 1
         self.total_steps += self.n

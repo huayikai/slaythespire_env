@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <deque>
@@ -24,6 +25,7 @@
 #include "constants/Relics.h"
 #include "constants/Rooms.h"
 #include "env/Env.h"
+#include "game/Game.h"
 
 namespace py = pybind11;
 using namespace sts;
@@ -169,8 +171,16 @@ struct VecEnv {
     py::array_t<std::uint8_t> practice;
     int runSlots;
     int poolCapacity = 0;
+    double practiceBossFraction = -1.0;
+    std::array<double, 4> practiceActWeights{};
+    struct PracticeSnapshot {
+        std::shared_ptr<const GameContext> state;
+        int attempts = 0;
+        int wins = 0;
+    };
     // Keep recent starts independently for each act and room tier.
-    std::array<std::deque<std::shared_ptr<const GameContext>>, 12> combatPool;
+    std::array<std::deque<std::shared_ptr<PracticeSnapshot>>, 12> combatPool;
+    std::vector<std::shared_ptr<PracticeSnapshot>> activePractice, finishedPractice;
 
     // characters: None (all Ironclad), one character for every slot, or a list of n (any mix).
     VecEnv(int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &characters,
@@ -206,7 +216,22 @@ struct VecEnv {
         }
         runSlots = fullRuns;
         poolCapacity = capacity;
+        practiceBossFraction = -1.0;
         for (int i = 0; i < n; ++i) envs[i].captureCombatStart = i < runSlots;
+    }
+
+    void configurePracticeSampling(double bossFraction, std::array<double, 4> actWeights) {
+        if (!(bossFraction >= 0.0 && bossFraction <= 1.0) ||
+            std::any_of(actWeights.begin(), actWeights.end(), [](double w) { return !std::isfinite(w) || w < 0; })) {
+            throw std::invalid_argument("expected a Boss fraction in [0, 1] and finite nonnegative act weights");
+        }
+        const auto largest = *std::max_element(actWeights.begin(), actWeights.end());
+        if (largest <= 0.0) throw std::invalid_argument("at least one act weight must be positive");
+        for (auto &weight : actWeights) weight /= largest;
+        practiceBossFraction = bossFraction;
+        practiceActWeights = actWeights;
+        activePractice.resize(n);
+        finishedPractice.resize(n);
     }
 
     int practicePoolSize() const {
@@ -222,11 +247,82 @@ struct VecEnv {
             const int tier = snapshot->curRoom == Room::BOSS ? 2 : (snapshot->curRoom == Room::ELITE ? 1 : 0);
             auto &bucket = combatPool[(snapshot->act - 1) * 3 + tier];
             if (static_cast<int>(bucket.size()) == poolCapacity) bucket.pop_front();
-            bucket.push_back(std::move(snapshot));
+            bucket.push_back(std::make_shared<PracticeSnapshot>(PracticeSnapshot{std::move(snapshot)}));
         }
     }
 
+    bool startSyntheticBoss(int i, int act, std::mt19937_64 &rng) {
+        GameContext state(chars[i], rng(), asc);
+        state.setFinalActAvailable(finalAct);
+        if (act > 1) state.transitionToAct(act);
+        state.floorNum = act == 4 ? 55 : 17 * act - 1;
+        state.curRoom = Room::BOSS;
+
+        const int extraCards = 5 + 6 * (act - 1) + static_cast<int>(rng() % 5);
+        for (int k = 0; k < extraCards; ++k) {
+            state.deck.obtainRaw(Card(getTrulyRandomCard(state.cardRng, chars[i])));
+        }
+        std::bernoulli_distribution upgrade(0.15 + 0.15 * (act - 1));
+        for (int k = 0; k < static_cast<int>(state.deck.cards.size()); ++k) {
+            if (state.deck.cards[k].canUpgrade() && upgrade(rng)) state.deck.upgrade(k);
+        }
+        const int relicCount = 1 + 2 * (act - 1) + static_cast<int>(rng() % 3);
+        for (int k = 0; k < relicCount; ++k) {
+            const auto tier = returnRandomRelicTier(state.relicRng, act);
+            state.obtainRelic(state.returnRandomScreenlessRelic(tier));
+        }
+        const int potionCount = static_cast<int>(rng() % (std::min(3, state.potionCapacity) + 1));
+        for (int k = 0; k < potionCount; ++k) state.obtainPotion(getRandomPotion(state.potionRng, chars[i]));
+        state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(0.5, 1.0)(rng)));
+        state.enterBattle(state.boss);
+        return envs[i].resetPractice(state, rng());
+    }
+
+    bool startStratifiedPractice(int i, std::mt19937_64 &rng) {
+        std::array<double, 12> nonBossWeights{};
+        std::array<double, 4> bossWeights = practiceActWeights;
+        if (!finalAct && combatPool[11].empty()) bossWeights[3] = 0.0;
+        double nonBossTotal = 0.0;
+        for (std::size_t j = 0; j < combatPool.size(); ++j) {
+            const auto tier = j % 3;
+            if (tier == 2 || combatPool[j].empty()) continue;
+            nonBossWeights[j] = practiceActWeights[j / 3] * (tier == 1 ? 2 : 1);
+            nonBossTotal += nonBossWeights[j];
+        }
+        const bool bossAvailable = std::any_of(bossWeights.begin(), bossWeights.end(), [](double w) { return w > 0; });
+        const bool boss = bossAvailable && (nonBossTotal == 0.0 ? practiceBossFraction > 0.0
+                                                              : std::bernoulli_distribution(practiceBossFraction)(rng));
+        std::size_t index;
+        if (boss) {
+            const auto act = std::discrete_distribution<std::size_t>(bossWeights.begin(), bossWeights.end())(rng);
+            index = act * 3 + 2;
+            if (combatPool[index].empty()) return startSyntheticBoss(i, static_cast<int>(act) + 1, rng);
+        } else {
+            if (nonBossTotal == 0.0) return false;
+            index = std::discrete_distribution<std::size_t>(nonBossWeights.begin(), nonBossWeights.end())(rng);
+        }
+        const auto &bucket = combatPool[index];
+        auto snapshot = bucket[rng() % bucket.size()];
+        if (boss && !std::bernoulli_distribution(0.1)(rng)) {
+            // Estimate learnability from repeated attempts, with a symmetric prior for new snapshots.
+            std::vector<double> weights;
+            weights.reserve(bucket.size());
+            for (const auto &entry : bucket) {
+                const double p = (entry->wins + 2.0) / (entry->attempts + 4.0);
+                const double uncertainty = p * (1.0 - p);
+                weights.push_back(uncertainty * uncertainty * uncertainty);
+            }
+            snapshot = bucket[std::discrete_distribution<std::size_t>(weights.begin(), weights.end())(rng)];
+        }
+        if (!envs[i].resetPractice(*snapshot->state, rng())) return false;
+        if (boss) activePractice[i] = std::move(snapshot);
+        return true;
+    }
+
     bool startPractice(int i, std::uint64_t resetSeed) {
+        std::mt19937_64 rng(resetSeed ^ 0x0d202e62883b7ff1ULL);
+        if (practiceBossFraction >= 0.0) return startStratifiedPractice(i, rng);
+
         std::array<int, 12> weights{};
         int total = 0;
         for (std::size_t j = 0; j < combatPool.size(); ++j) {
@@ -236,13 +332,12 @@ struct VecEnv {
             }
         }
         if (!total) return false;
-        std::mt19937_64 rng(resetSeed ^ 0x0d202e62883b7ff1ULL);
         int ticket = static_cast<int>(rng() % total);
         for (std::size_t j = 0; j < weights.size(); ++j) {
             if (ticket < weights[j]) {
                 const auto &bucket = combatPool[j];
                 const auto &snapshot = bucket[rng() % bucket.size()];
-                return envs[i].resetPractice(*snapshot, rng());
+                return envs[i].resetPractice(*snapshot->state, rng());
             }
             ticket -= weights[j];
         }
@@ -264,6 +359,8 @@ struct VecEnv {
     void reset(const std::vector<std::uint64_t> &seeds) {
         if (static_cast<int>(seeds.size()) != n) throw std::invalid_argument("need one seed per env");
         for (auto &bucket : combatPool) bucket.clear();
+        std::fill(activePractice.begin(), activePractice.end(), nullptr);
+        std::fill(finishedPractice.begin(), finishedPractice.end(), nullptr);
         for (int i = 0; i < n; ++i) {
             envs[i].reset(seeds[i], asc, finalAct, chars[i], Env::randomStartCards(seeds[i], chars[i], startShare, startMax),
                           Env::randomStartThin(seeds[i], startShare, thinShare));
@@ -295,6 +392,7 @@ struct VecEnv {
                     e.observe(finalObs.mutable_data(i, 0));
                     e.episode.truncated = cut;
                     if (record) finished[i].push_back(e);   // nothing to report without the log
+                    if (practiceBossFraction >= 0.0) finishedPractice[i] = std::move(activePractice[i]);
                     if (i < runSlots || !startPractice(i, nextSeed[i])) {
                         auto snapshot = std::move(e.combatStart);
                         e.reset(nextSeed[i], asc, finalAct, chars[i],
@@ -305,6 +403,13 @@ struct VecEnv {
                     nextSeed[i] += n;
                 }
                 refresh(i);
+            }
+        }
+        for (std::size_t i = 0; i < finishedPractice.size(); ++i) {
+            auto snapshot = std::move(finishedPractice[i]);
+            if (snapshot && term[i]) {
+                ++snapshot->attempts;
+                snapshot->wins += w[i];
             }
         }
         if (poolCapacity) collectCombatStarts();
@@ -509,6 +614,7 @@ PYBIND11_MODULE(sts_env, m) {
         .def("action_previews", &VecEnv::actionPreviews)
         .def("pop_episodes", &VecEnv::popEpisodes)
         .def("configure_practice", &VecEnv::configurePractice)
+        .def("configure_practice_sampling", &VecEnv::configurePracticeSampling)
         .def_property_readonly("practice_pool_size", &VecEnv::practicePoolSize)
         .def_readonly("practice", &VecEnv::practice)
         .def_readonly("obs", &VecEnv::obs)
