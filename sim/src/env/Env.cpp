@@ -87,6 +87,146 @@ void putCard(float *p, CardId id, bool upgraded) {
     p[1] = upgraded ? 1.0f : 0.0f;
 }
 
+// Advertised amounts and offered items, without reading hidden outcomes.
+void putEventOffer(float *q, const GameContext &gc, int option) {
+    const auto &info = gc.info;
+    const bool unfavorable = gc.ascension >= 15;
+    float &gold = q[CHOICE_EVENT], &hp = q[CHOICE_EVENT + 1], &maxHp = q[CHOICE_EVENT + 2];
+    float *card = q + CHOICE_EVENT + 3;
+    float &potion = q[CHOICE_EVENT + 5], &relic = q[CHOICE_EVENT + 6];
+    const auto giveCard = [&](int index) {
+        if (index >= 0 && index < gc.deck.size()) {
+            const auto &c = gc.deck.cards[index];
+            putCard(card, c.id, c.upgraded);
+            q[4] = static_cast<float>(c.misc);
+        }
+    };
+    switch (gc.curEvent) {
+        case Event::WE_MEET_AGAIN:
+            if (option == 0) potion = id1(static_cast<int>(gc.potions[info.potionIdx]));
+            if (option == 1) gold = -info.gold;
+            if (option == 2) giveCard(info.cardIdx);
+            break;
+        case Event::FALLING:
+            if (option < 3) {
+                const int cards[] = {info.skillCardDeckIdx, info.powerCardDeckIdx, info.attackCardDeckIdx};
+                giveCard(cards[option]);
+            }
+            break;
+        case Event::NLOTH:
+            if (option < 2) {
+                const int index = option == 0 ? info.relicIdx0 : info.relicIdx1;
+                relic = id1(static_cast<int>(gc.relics.relics[index].id));
+            }
+            break;
+        case Event::FORGOTTEN_ALTAR:
+            if (option == 0) relic = id1(static_cast<int>(RelicId::GOLDEN_IDOL));
+            if (option == 1) { hp = -info.hpAmount0; maxHp = 5; }
+            break;
+        case Event::THE_MOAI_HEAD:
+            if (option == 0) maxHp = -info.hpAmount0;
+            if (option == 1) { gold = 333; relic = id1(static_cast<int>(RelicId::GOLDEN_IDOL)); }
+            break;
+        case Event::VAMPIRES:
+            if (option == 0) maxHp = -info.hpAmount0;
+            if (option == 1) relic = id1(static_cast<int>(RelicId::BLOOD_VIAL));
+            break;
+        case Event::GHOSTS:
+            if (option == 0) maxHp = -info.hpAmount0;
+            break;
+        case Event::GOLDEN_IDOL:
+            if (option == 3) hp = -info.hpAmount0;
+            if (option == 4) maxHp = -info.hpAmount1;
+            break;
+        case Event::GOLDEN_SHRINE:
+            if (option == 0) gold = unfavorable ? 50 : 100;
+            if (option == 1) gold = 275;
+            break;
+        case Event::PLEADING_VAGRANT:
+            if (option == 0) gold = -85;
+            break;
+        case Event::OLD_BEGGAR:
+            if (option == 0) gold = -75;
+            break;
+        case Event::MASKED_BANDITS:
+            if (option == 0) gold = -gc.gold;
+            break;
+        case Event::TOMB_OF_LORD_RED_MASK:
+            if (option == 0) gold = 222;
+            if (option == 1) gold = -gc.gold;
+            break;
+        case Event::CURSED_TOME:
+            if (option >= 2 && option <= 4) hp = -(option - 1);
+            if (option == 5) hp = unfavorable ? -15 : -10;
+            if (option == 6) hp = -3;
+            break;
+        case Event::WING_STATUE:
+            if (option == 0) hp = -7;
+            break;
+        case Event::THE_SSSSSERPENT:
+            if (option == 0) gold = unfavorable ? 150 : 175;
+            break;
+        case Event::THE_NEST:
+            if (option == 0) gold = unfavorable ? 50 : 99;
+            if (option == 1) hp = -6;
+            break;
+        case Event::MINDBLOOM:
+            if (option == 2) gold = 999;
+            break;
+        case Event::DESIGNER_IN_SPIRE:
+            if (option < 5) {
+                const int prices[] = {unfavorable ? 50 : 40, unfavorable ? 50 : 40,
+                                      unfavorable ? 75 : 60, unfavorable ? 75 : 60, unfavorable ? 110 : 90};
+                gold = -prices[option];
+            } else if (option == 5) {
+                hp = unfavorable ? -5 : -3;
+            }
+            break;
+        case Event::KNOWING_SKULL: {
+            const int costs[] = {info.hpAmount0, info.hpAmount1, info.hpAmount2, 6};
+            if (option < 4) hp = -costs[option];
+            if (option == 1) gold = 90;
+            break;
+        }
+        case Event::FACE_TRADER:
+            if (option == 0) { hp = -info.hpAmount0; gold = unfavorable ? 50 : 75; }
+            break;
+        case Event::THE_CLERIC:
+            if (option == 0) { gold = -35; hp = info.hpAmount0; }
+            if (option == 1) gold = unfavorable ? -75 : -50;
+            break;
+        case Event::THE_WOMAN_IN_BLUE:
+            if (option < 3) gold = -(20 + 10 * option);
+            if (option == 3 && unfavorable) hp = -info.hpAmount0;
+            break;
+        case Event::THE_JOUST:
+            gold = -50;
+            break;
+        case Event::THE_LIBRARY:
+            if (option == 1) hp = info.hpAmount0;
+            break;
+        case Event::SHINING_LIGHT:
+            if (option == 0) hp = -info.hpAmount0;
+            break;
+        case Event::SCRAP_OOZE:
+            if (option == 0) hp = -((unfavorable ? 5 : 3) + info.eventData);
+            break;
+        case Event::SENSORY_STONE:
+            hp = -5 * option;
+            break;
+        case Event::WINDING_HALLS:
+            if (option == 0) hp = -info.hpAmount0;
+            if (option == 1) hp = info.hpAmount1;
+            if (option == 2) maxHp = -info.hpAmount2;
+            break;
+        case Event::WORLD_OF_GOOP:
+            if (option == 0) { gold = 75; hp = -11; }
+            break;
+        default:
+            break;
+    }
+}
+
 }  // namespace
 
 namespace {
@@ -745,6 +885,10 @@ void Env::observe(float *out) const {
     auto cardChoice = [&](int i, CardId id, bool up, float extra = 0, float extra2 = 0) {
         choice(i, ChoiceKind::CARD, id1(static_cast<int>(id)), up ? 1.0f : 0.0f, extra, extra2);
     };
+    auto instanceChoice = [&](int i, const CardInstance &card, bool picked = false) {
+        cardChoice(i, card.id, card.upgraded, picked ? 1.0f : 0.0f,
+                   card.usesSpecialData() ? static_cast<float>(card.specialData) : 0.0f);
+    };
     if (battle && bc.inputState == InputState::CARD_SELECT) {
         const auto task = bc.cardSelectInfo.cardSelectTask;
         switch (task) {
@@ -757,13 +901,13 @@ void Env::observe(float *out) const {
                 break;
             case CardSelectTask::EXHUME:
                 for (int i = 0; i < bc.cards.exhaustPile.size() && i < N_CHOICES; ++i)
-                    cardChoice(i, bc.cards.exhaustPile[i].id, bc.cards.exhaustPile[i].upgraded);
+                    instanceChoice(i, bc.cards.exhaustPile[i]);
                 break;
             case CardSelectTask::HEADBUTT:
             case CardSelectTask::HOLOGRAM:
             case CardSelectTask::LIQUID_MEMORIES_POTION:
                 for (int i = 0; i < bc.cards.discardPile.size() && i < N_CHOICES; ++i)
-                    cardChoice(i, bc.cards.discardPile[i].id, bc.cards.discardPile[i].upgraded);
+                    instanceChoice(i, bc.cards.discardPile[i]);
                 break;
             case CardSelectTask::SEEK:
             case CardSelectTask::SECRET_TECHNIQUE:
@@ -771,14 +915,14 @@ void Env::observe(float *out) const {
                 int order[CardManager::MAX_GROUP_SIZE];
                 const int n = task == CardSelectTask::SEEK ? bc.seekGridOrder(order) : bc.drawGridOrder(order);
                 for (int i = 0; i < n && i < N_CHOICES; ++i)
-                    cardChoice(i, bc.cards.drawPile[order[i]].id, bc.cards.drawPile[order[i]].upgraded);
+                    instanceChoice(i, bc.cards.drawPile[order[i]]);
                 break;
             }
             case CardSelectTask::OMNISCIENCE: {
                 int order[CardManager::MAX_GROUP_SIZE];
                 const int n = bc.seekGridOrder(order);
                 for (int i = 0; i < n && i < N_CHOICES; ++i)
-                    cardChoice(i, bc.cards.drawPile[order[i]].id, bc.cards.drawPile[order[i]].upgraded);
+                    instanceChoice(i, bc.cards.drawPile[order[i]]);
                 break;
             }
             case CardSelectTask::SCRY: {   // grid 0 = draw pile top; a1 = picked
@@ -786,14 +930,14 @@ void Env::observe(float *out) const {
                 for (int i = 0; i < bc.cardSelectInfo.data0 && i < N_CHOICES; ++i) {
                     const bool picked = std::find(multiSel.begin(), multiSel.end(), i) != multiSel.end();
                     const auto &c = bc.cards.drawPile[size - 1 - i];
-                    cardChoice(i, c.id, c.upgraded, picked ? 1.0f : 0.0f);
+                    instanceChoice(i, c, picked);
                 }
                 break;
             }
             case CardSelectTask::MEDITATE:   // discard pile order; a1 = picked
                 for (int i = 0; i < bc.cards.discardPile.size() && i < N_CHOICES; ++i) {
                     const bool picked = std::find(multiSel.begin(), multiSel.end(), i) != multiSel.end();
-                    cardChoice(i, bc.cards.discardPile[i].id, bc.cards.discardPile[i].upgraded, picked ? 1.0f : 0.0f);
+                    instanceChoice(i, bc.cards.discardPile[i], picked);
                 }
                 break;
             case CardSelectTask::WISH: {   // the option cards (upgraded with Wish+)
@@ -812,7 +956,7 @@ void Env::observe(float *out) const {
             default:   // hand selects
                 for (int i = 0; i < bc.cards.cardsInHand; ++i) {
                     const bool picked = std::find(multiSel.begin(), multiSel.end(), i) != multiSel.end();
-                    cardChoice(i, bc.cards.hand[i].id, bc.cards.hand[i].upgraded, picked ? 1.0f : 0.0f);
+                    instanceChoice(i, bc.cards.hand[i], picked);
                 }
                 break;
         }
@@ -831,7 +975,11 @@ void Env::observe(float *out) const {
                                id1(static_cast<int>(in.neowRewards[i].d)));
                     }
                 } else {
-                    for (int i = 0; i < 16; ++i) if (valid[ACT_CHOOSE + i]) choice(i, ChoiceKind::EVENT_OPTION, static_cast<float>(i));
+                    for (int i = 0; i < 16; ++i) {
+                        if (!valid[ACT_CHOOSE + i]) continue;
+                        choice(i, ChoiceKind::EVENT_OPTION, static_cast<float>(i));
+                        putEventOffer(c + CHOICE_W * i, gc, i);
+                    }
                 }
                 break;
             case ScreenState::REWARDS: {
@@ -878,8 +1026,10 @@ void Env::observe(float *out) const {
                 choice(3, ChoiceKind::SKIP);
                 break;
             case ScreenState::CARD_SELECT:
-                for (int i = 0; i < in.toSelectCards.size() && i < N_CHOICES; ++i)
-                    cardChoice(i, in.toSelectCards[i].card.id, in.toSelectCards[i].card.upgraded);
+                for (int i = 0; i < in.toSelectCards.size() && i < N_CHOICES; ++i) {
+                    const auto &card = in.toSelectCards[i].card;
+                    cardChoice(i, card.id, card.upgraded, 0.0f, static_cast<float>(card.misc));
+                }
                 break;
             case ScreenState::MAP_SCREEN:
                 if (gc.curMapNodeY == 14) {
@@ -905,7 +1055,10 @@ void Env::observe(float *out) const {
 
     // ---- master deck (deck order, as the deck view shows it)
     for (int i = 0; i < gc.deck.size() && i < MAX_DECK; ++i) {
-        putCard(out + OBS_DECK + CARD_W * i, gc.deck.cards[i].id, gc.deck.cards[i].upgraded);
+        const auto &card = gc.deck.cards[i];
+        float *row = out + OBS_DECK + CARD_W * i;
+        putCard(row, card.id, card.upgraded);
+        row[2] = static_cast<float>(card.misc);
     }
     if (inBattle) {   // Lesson Learned upgrades the master deck at once in the game; the sim applies it on exit
         for (auto i : bc.watcher.lessonUpgrades) {
@@ -960,6 +1113,10 @@ void Env::observe(float *out) const {
     pl[3] = static_cast<float>(p.energy); pl[4] = static_cast<float>(bc.turn);
     pl[5] = static_cast<float>(bc.cards.cardsInHand); pl[6] = static_cast<float>(bc.cards.drawPile.size());
     pl[7] = static_cast<float>(bc.inputState);
+    pl[8] = static_cast<float>(p.energyPerTurn);
+    pl[9] = static_cast<float>(p.cardsPlayedThisTurn);
+    pl[10] = static_cast<float>(p.attacksPlayedThisTurn);
+    pl[11] = static_cast<float>(p.cardsDiscardedThisTurn);
     for (int i = 1; i < N_PLAYER_STATUS; ++i) {
         const auto st = static_cast<PlayerStatus>(i);
         if (!p.hasStatusRuntime(st)) continue;
@@ -1007,24 +1164,35 @@ void Env::observe(float *out) const {
         q[3] = playable ? 1.0f : 0.0f;
         q[4] = ci.requiresTarget() ? 1.0f : 0.0f;
         q[5] = std::find(multiSel.begin(), multiSel.end(), h) != multiSel.end() ? 1.0f : 0.0f;
+        q[6] = ci.usesSpecialData() ? static_cast<float>(ci.specialData) : 0.0f;
     }
 
     // ---- piles: the draw pile sorted (its order is hidden), discard and exhaust in pile order
     // a pile can hold more than MAX_PILE cards: sort the whole pile first, else the cut depends on the hidden order
-    thread_local std::vector<std::uint32_t> keys;
+    thread_local std::vector<std::array<int, 3>> keys;
     keys.clear();
     for (const auto &ci : bc.cards.drawPile) {
-        keys.push_back(static_cast<std::uint32_t>(ci.id) << 1 | (ci.upgraded ? 1U : 0U));
+        keys.push_back({static_cast<int>(ci.id), ci.upgraded, ci.usesSpecialData() ? ci.specialData : 0});
     }
     if (leakControl != 1) {
         std::sort(keys.begin(), keys.end());
     }
     const int nd = std::min<int>(static_cast<int>(keys.size()), MAX_PILE);
-    for (int i = 0; i < nd; ++i) putCard(out + OBS_DRAW + CARD_W * i, static_cast<CardId>(keys[i] >> 1), keys[i] & 1U);
-    for (int i = 0; i < bc.cards.discardPile.size() && i < MAX_PILE; ++i)
-        putCard(out + OBS_DISCARD + CARD_W * i, bc.cards.discardPile[i].id, bc.cards.discardPile[i].upgraded);
-    for (int i = 0; i < bc.cards.exhaustPile.size() && i < MAX_PILE; ++i)
-        putCard(out + OBS_EXHAUST + CARD_W * i, bc.cards.exhaustPile[i].id, bc.cards.exhaustPile[i].upgraded);
+    for (int i = 0; i < nd; ++i) {
+        float *row = out + OBS_DRAW + CARD_W * i;
+        putCard(row, static_cast<CardId>(keys[i][0]), keys[i][1] != 0);
+        row[2] = static_cast<float>(keys[i][2]);
+    }
+    const auto putPile = [&](const auto &pile, float *rows) {
+        for (int i = 0; i < pile.size() && i < MAX_PILE; ++i) {
+            const auto &card = pile[i];
+            float *row = rows + CARD_W * i;
+            putCard(row, card.id, card.upgraded);
+            row[2] = card.usesSpecialData() ? static_cast<float>(card.specialData) : 0.0f;
+        }
+    };
+    putPile(bc.cards.discardPile, out + OBS_DISCARD);
+    putPile(bc.cards.exhaustPile, out + OBS_EXHAUST);
 }
 
 void Env::actionPreviews(float *out, const std::uint8_t *valid) const {

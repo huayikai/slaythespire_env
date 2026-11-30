@@ -141,7 +141,7 @@ Selections that take several clicks in the game are env state, not sim state: ma
 Meditate discard pile) collect picks (picking again un-picks; at most 10) until confirm, then apply them in pick order; Match and Keep takes one card per step, shows
 the first card face up, then flips the pair.
 
-## Observation (1,761 floats, `OBS_VERSION` 3)
+## Observation (2,511 floats, `OBS_VERSION` 4)
 
 Ids are raw enum values + 1 (0 = empty). Offsets are constants in `Env.h` (`OBS_*`).
 
@@ -150,12 +150,12 @@ Ids are raw enum values + 1 (0 = empty). Offsets are constants in `Env.h` (`OBS_
 | global (32) | hp, max hp, gold, floor, act, ascension, screen, in battle, room, event, map x/y, keys, act boss, potion slots and ids, deck size, relic count, burning elite position, select task / count / picks, Match and Keep first pick, chest size, outcome |
 | relics (40 x 2) | relic ids in pickup order; the number shown on the relic + 1, 0 when none |
 | map (105 x 2) | room symbol per node, edge bits (x-1, x, x+1) |
-| choices (64 x 6) | kind, 4 values (card id / upgraded / price / reward group, relic, potion, gold, map room, ...), valid |
-| deck (96 x 2) | master deck in deck order |
-| player (8 + 88) | hp, max hp, block, energy, turn, hand size, draw pile size, input state; every power's amount (1 for flag powers) |
-| monsters (5 x 49) | id, hp, max hp, block, gone, half dead, targetable, intent, shown damage, hits; powers |
-| hand (10 x 6) | card id, upgraded, cost this turn, playable, needs target, picked |
-| draw / discard / exhaust (64 x 2 each) | draw pile **sorted** by (id, upgraded); discard and exhaust in pile order |
+| choices (64 x 13) | kind, 4 context values, valid; then advertised gold / current HP / max HP change, offered card ID / upgraded, offered potion ID, offered relic ID for supported event options. Context value 4 stores card instance misc where applicable. |
+| deck (96 x 3) | card ID, upgraded, persistent misc in deck order |
+| player (12 + 87) | hp, max hp, block, energy, turn, hand size, draw pile size, input state, base energy per turn, cards played, attacks played, cards discarded; every power's amount (1 for flag powers) |
+| monsters (5 x 52) | id, hp, max hp, block, gone, half dead, targetable, intent, shown damage, hits; powers |
+| hand (10 x 7) | card id, upgraded, cost this turn, playable, needs target, picked, instance misc |
+| draw / discard / exhaust (64 x 3 each) | card ID, upgraded, instance misc; draw **sorted** by all three fields; discard and exhaust in pile order |
 | class (64) | v2: [0] character + 1 (also out of combat), [1] stance (NEUTRAL, CALM, WRATH, DIVINITY), [2] orb slots, [3..32] 10 orbs x (type + 1 with 1 = empty slot, passive, evoke) in slot order (`ORB_NAMES`; only the first [2] slots are filled), [33..42] retain flag per hand card, [43] Well-Laid Plans retain amount, [44..55] the first 4 Nightmare copies due next turn (4 x: card id + 1, upgraded, count; the sim keeps any number), [56..61] Defect: Storm, Heatsinks, Machine Learning, Self Repair amounts, Lightning and Frost orbs channeled this combat (Thunder Strike, Blizzard), [62..63] Watcher: Mental Fortress, Rushdown amounts (Mantra, Devotion, Battle Hymn, Foresight, Like Water, Establishment, Deva Form, Fasting, Master Reality, Wave of the Hand, Omega, Blasphemy are PlayerStatus columns in the player block) |
 
 Hidden and kept out: RNG streams, draw pile order, upcoming encounters / events / relic, card and potion pools, the
@@ -167,9 +167,10 @@ Secret Weapon / Technique: the game shows the draw pile's matching cards in a ra
 (cardRandomRng). The core used draw pile positions, which would leak the draw order; it now
 keeps the rng state from before the grid and rebuilds the shown order (`BattleContext::drawGridOrder`).
 
-Not in v1 (less than the player sees, never more): the counters of the few relics outside `shownRelicCounter`,
-event option values shown in the option text (hp / gold amounts), card `misc` values (Ritual
-Dagger, Genetic Algorithm), the shown order of monsters when it differs from sim slots.
+Card misc holds instance-dependent values such as Claw's damage bonus, Genetic Algorithm's block, or
+Searing Blow's upgrade count. Event amounts describe advertised effects before modifiers, caps, and random outcomes.
+Unsupported event offers have zero payload. Some visible relic counters and the shown order of monsters when it
+differs from sim slots are still omitted.
 
 ## Checks (`build/core/Release/sts_env_check.exe`, `python -m sts_rl.check_env`)
 

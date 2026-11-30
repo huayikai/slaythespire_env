@@ -485,6 +485,7 @@ PYBIND11_MODULE(sts_env, m) {
     m.attr("OBS_LAYOUT") = layout;
     m.attr("MONSTER_BASE") = MONSTER_BASE;
     m.attr("N_PLAYER_BASE") = N_PLAYER_BASE;
+    m.attr("CHOICE_EVENT") = CHOICE_EVENT;
     m.attr("CLASS_ORBS") = CLASS_ORBS;
     m.attr("CLASS_RETAIN") = CLASS_RETAIN;
     m.attr("CLASS_DEFECT") = CLASS_DEFECT;

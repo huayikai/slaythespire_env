@@ -35,16 +35,16 @@ namespace sts::env {
     constexpr int OBS_GLOBAL = 0, N_GLOBAL = 32;
     constexpr int OBS_RELICS = OBS_GLOBAL + N_GLOBAL, MAX_RELICS = 40, RELIC_W = 2;
     constexpr int OBS_MAP = OBS_RELICS + MAX_RELICS * RELIC_W, MAP_W = 2, N_MAP = 15 * 7 * MAP_W;
-    constexpr int OBS_CHOICES = OBS_MAP + N_MAP, CHOICE_W = 6;
-    constexpr int OBS_DECK = OBS_CHOICES + N_CHOICES * CHOICE_W, MAX_DECK = 96, CARD_W = 2;
-    constexpr int OBS_PLAYER = OBS_DECK + MAX_DECK * CARD_W, N_PLAYER_BASE = 8;
+    constexpr int OBS_CHOICES = OBS_MAP + N_MAP, CHOICE_EVENT = 6, CHOICE_W = CHOICE_EVENT + 7;
+    constexpr int OBS_DECK = OBS_CHOICES + N_CHOICES * CHOICE_W, MAX_DECK = 96, CARD_W = 3;
+    constexpr int OBS_PLAYER = OBS_DECK + MAX_DECK * CARD_W, N_PLAYER_BASE = 12;
     constexpr int N_PLAYER_STATUS = static_cast<int>(PlayerStatus::THE_BOMB) + 1;
     constexpr int OBS_MONSTERS = OBS_PLAYER + N_PLAYER_BASE + N_PLAYER_STATUS;
     constexpr int N_MONSTER_STATUS = static_cast<int>(MonsterStatus::STASIS) + 1;
     constexpr int MONSTER_BASE = 10, MONSTER_W = MONSTER_BASE + N_MONSTER_STATUS;
-    constexpr int OBS_HAND = OBS_MONSTERS + 5 * MONSTER_W, HAND_W = 6;
+    constexpr int OBS_HAND = OBS_MONSTERS + 5 * MONSTER_W, HAND_W = 7;
     constexpr int MAX_PILE = CardManager::MAX_GROUP_SIZE;
-    constexpr int OBS_DRAW = OBS_HAND + 10 * HAND_W;          // sorted by (id, upgraded): the game's draw pile view
+    constexpr int OBS_DRAW = OBS_HAND + 10 * HAND_W;          // canonical order of the visible draw pile contents
     constexpr int OBS_DISCARD = OBS_DRAW + MAX_PILE * CARD_W;  // pile order
     constexpr int OBS_EXHAUST = OBS_DISCARD + MAX_PILE * CARD_W;
     constexpr int OBS_CLASS = OBS_EXHAUST + MAX_PILE * CARD_W, N_CLASS = 64, MAX_ORBS = 10, ORB_W = 3;
@@ -52,7 +52,7 @@ namespace sts::env {
     constexpr int CLASS_DEFECT = CLASS_SILENT + 13;   // 56..61: Defect powers without a PlayerStatus entry
     constexpr int CLASS_WATCHER = CLASS_DEFECT + 6;   // 62..63: Mental Fortress, Rushdown amounts
     constexpr int OBS_SIZE = OBS_CLASS + N_CLASS;
-    constexpr int OBS_VERSION = 3;
+    constexpr int OBS_VERSION = 4;
 
     // ---- Episode log (observability): what happened in the run, kept as the env steps. Not part of the observation.
 

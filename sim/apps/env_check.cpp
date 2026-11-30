@@ -231,6 +231,34 @@ void checkSeparateGoldRewards() {
     std::puts("separate gold rewards: OK");
 }
 
+void checkEventOffers() {
+    Env env;
+    env.reset(42, 0, true, CharacterClass::IRONCLAD);
+    env.gc.screenState = ScreenState::EVENT_SCREEN;
+    env.gc.curEvent = Event::WE_MEET_AGAIN;
+    env.gc.info.potionIdx = -1;
+    env.gc.info.gold = 57;
+    env.gc.info.cardIdx = env.gc.deck.size();
+    env.gc.deck.obtainRaw(Card(CardId::RAMPAGE, 1));
+    Frame frame;
+    env.observe(frame.obs.data());
+    const auto *gold = frame.obs.data() + OBS_CHOICES + CHOICE_W;
+    const auto *card = gold + CHOICE_W;
+    if (!gold[5] || gold[CHOICE_EVENT] != -57 || !card[5] ||
+            card[CHOICE_EVENT + 3] != 1 + static_cast<int>(CardId::RAMPAGE) || card[CHOICE_EVENT + 4] != 1) {
+        fail("We Meet Again: the selected option must identify its advertised payment");
+    }
+
+    env.gc.curEvent = Event::WORLD_OF_GOOP;
+    env.gc.info.goldLoss = 20;
+    Frame other;
+    const auto before = frameHash(env, frame);
+    env.gc.info.goldLoss = 50;
+    if (before != frameHash(env, other)) {
+        fail("World of Goop: the unrevealed amount of the gold loss must stay hidden");
+    }
+}
+
 struct Stats { std::uint64_t steps = 0, games = 0, floors = 0, wins = 0; };
 
 void bench(int threads, double seconds, int asc) {
@@ -289,6 +317,7 @@ int main(int argc, char **argv) {
         if (gChar == CharacterClass::INVALID) { std::fprintf(stderr, "unknown character %s\n", argv[charArg]); return 2; }
     }
     if (mode == "check") {
+        checkEventOffers();
         check(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 0, 0);
         std::printf(failures ? "FAILED: %d\n" : "OK\n", failures);
         return failures ? 1 : 0;

@@ -48,13 +48,24 @@ def decode(obs) -> dict:
         if q[0] == 0:
             continue
         kind = N.CHOICE_KINDS[int(q[0])]
-        choices.append({"index": i, "kind": kind, "valid": bool(q[5]), "what": _choice_text(kind, q, shop)})
+        choice = {"index": i, "kind": kind, "valid": bool(q[5]), "what": _choice_text(kind, q, shop)}
+        if kind == "EVENT_OPTION":
+            gold, hp, max_hp, card, upgraded, potion, relic = q[N.CHOICE_EVENT:]
+            choice["offer"] = {
+                "gold": int(gold), "hp": int(hp), "max_hp": int(max_hp),
+                "lose_card": _card((card, upgraded)), "card_misc": int(q[4]),
+                "lose_potion": _name(N.POTION_NAMES, potion) if potion else None,
+                "lose_relic": _name(N.RELIC_NAMES, relic) if relic else None,
+            }
+        choices.append(choice)
     out["choices"] = choices
     if battle:
         p = _block(obs, "player")[0]
         nb = N.N_PLAYER_BASE
         out["player"] = {
             "hp": int(p[0]), "max_hp": int(p[1]), "block": int(p[2]), "energy": int(p[3]), "turn": int(p[4]),
+            "energy_per_turn": int(p[8]), "cards_played": int(p[9]),
+            "attacks_played": int(p[10]), "cards_discarded": int(p[11]),
             "status": {N.PLAYER_STATUS_NAMES[i]: int(p[nb + i]) for i in range(1, len(p) - nb) if p[nb + i]},
         }
         mons = []
@@ -70,7 +81,7 @@ def decode(obs) -> dict:
             mons.append(m)
         out["monsters"] = mons
         out["hand"] = [{"card": _card(q), "cost": int(q[2]), "playable": bool(q[3]), "target": bool(q[4]),
-                        "retain": bool(c[N.CLASS_RETAIN + h])}
+                        "retain": bool(c[N.CLASS_RETAIN + h]), "card_misc": int(q[6])}
                        for h, q in enumerate(_block(obs, "hand")) if q[0]]
         out["stance"] = N.STANCE_NAMES[int(c[1])] if int(c[1]) < len(N.STANCE_NAMES) else "?"
         orbs = c[N.CLASS_ORBS:N.CLASS_ORBS + N.MAX_ORBS * N.ORB_W].reshape(N.MAX_ORBS, N.ORB_W)
