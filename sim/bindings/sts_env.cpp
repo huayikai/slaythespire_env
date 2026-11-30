@@ -26,6 +26,7 @@
 #include "constants/Rooms.h"
 #include "env/Env.h"
 #include "game/Game.h"
+#include "sim/search/Action.h"
 
 namespace py = pybind11;
 using namespace sts;
@@ -164,6 +165,17 @@ struct VecEnv {
     std::vector<std::uint64_t> nextSeed;
     std::vector<std::vector<Env>> finished;   // per slot, ended runs not yet popped
     py::array_t<float> obs, finalObs;
+    static constexpr int CRITIC_VERSION = 2;
+    static constexpr int CRITIC_DRAW = 2 * MAX_PILE;
+    static constexpr int CRITIC_MOVES = 5;
+    static constexpr int CRITIC_ENCOUNTERS = 16 + 10 + 2;
+    static constexpr int CRITIC_EVENT_POOL = std::size(eventGameNames);
+    static constexpr int CRITIC_RELIC_POOL = std::size(relicNames);
+    static constexpr int CRITIC_W = CRITIC_DRAW + CRITIC_MOVES + CRITIC_ENCOUNTERS
+                                   + 3 * CRITIC_EVENT_POOL + 5 * CRITIC_RELIC_POOL;
+    std::vector<std::int16_t> finalCritic;
+    py::array_t<std::uint8_t> finalCriticMask;
+    py::array_t<float> finalCriticPreviews;
     py::array_t<std::uint8_t> mask, terminated, truncated, won;
     py::array_t<std::int32_t> floor;
     py::array_t<std::uint64_t> seed;
@@ -356,6 +368,86 @@ struct VecEnv {
         return out;
     }
 
+    // Separate from all public observations and previews. Only the learner requests it.
+    static void writeCritic(const Env &e, std::int16_t *out) {
+        std::fill_n(out, CRITIC_W, 0);
+        if (e.inBattle) {
+            const auto &draw = e.bc.cards.drawPile;
+            for (int i = 0; i < MAX_PILE && i < draw.size(); ++i) {
+                const auto &card = draw[draw.size() - 1 - i];
+                out[2 * i] = static_cast<int>(card.id) + 1;
+                out[2 * i + 1] = card.upgraded;
+            }
+            if (e.isValid(ACT_END_TURN)) {
+                // STS1 rolls during enemy turns, with scripted moves and extra RNG draws.
+                // Advance a disposable combat copy through the real turn scheduler.
+                auto trial = e.bc;
+                search::Action(search::ActionType::END_TURN).execute(trial);
+                if (!trial.isBattleOver && trial.turn > e.bc.turn) {
+                    for (int i = 0; i < CRITIC_MOVES && i < e.bc.monsters.monsterCount
+                                    && i < trial.monsters.monsterCount; ++i) {
+                        const auto &before = e.bc.monsters.arr[i];
+                        const auto &after = trial.monsters.arr[i];
+                        if (before.id == after.id && !after.isDeadOrEscaped())
+                            out[CRITIC_DRAW + i] = static_cast<int>(after.moveHistory[0]);
+                    }
+                }
+            }
+        }
+        const auto &g = e.gc;
+        auto *future = out + CRITIC_DRAW + CRITIC_MOVES;
+        for (int i = g.monsterListOffset; i < g.monsterList.size(); ++i)
+            future[i - g.monsterListOffset] = static_cast<int>(g.monsterList[i]) + 1;
+        for (int i = g.eliteMonsterListOffset; i < g.eliteMonsterList.size(); ++i)
+            future[16 + i - g.eliteMonsterListOffset] = static_cast<int>(g.eliteMonsterList[i]) + 1;
+        if (g.boss != MonsterEncounter::INVALID)
+            future[26] = static_cast<int>(g.boss) + 1;
+        if (g.act == 3 && g.secondBoss != MonsterEncounter::INVALID)
+            future[27] = static_cast<int>(g.secondBoss) + 1;
+        // STS1 rolls events at room entry. Pool membership carries no promised order.
+        auto *events = future + CRITIC_ENCOUNTERS;
+        const std::vector<Event> *eventPools[] = {&g.eventList, &g.shrineList, &g.specialOneTimeEventList};
+        for (int i = 0; i < 3; ++i) {
+            for (auto id : *eventPools[i]) {
+                const int raw = static_cast<int>(id);
+                events[i * CRITIC_EVENT_POOL + raw] = raw + 1;
+            }
+        }
+        auto *relics = events + 3 * CRITIC_EVENT_POOL;
+        const std::vector<RelicId> *pools[] = {&g.commonRelicPool, &g.uncommonRelicPool, &g.rareRelicPool,
+                                              &g.shopRelicPool, &g.bossRelicPool};
+        for (int i = 0; i < 5; ++i) {
+            // Most tiers consume from the back; boss relics consume from the front.
+            const auto &pool = *pools[i];
+            for (int k = 0; k < static_cast<int>(pool.size()) && k < CRITIC_RELIC_POOL; ++k)
+                relics[i * CRITIC_RELIC_POOL + k] = static_cast<int>(pool[i == 4 ? k : pool.size() - 1 - k]) + 1;
+        }
+    }
+
+    void enableCriticTraining() {
+        finalCritic.assign(n * CRITIC_W, 0);
+        finalCriticMask = py::array_t<std::uint8_t>({n, N_ACTIONS});
+        finalCriticPreviews = py::array_t<float>({n, N_ACTIONS, ACTION_PREVIEW_W});
+    }
+
+    py::array_t<std::int16_t> criticInputs(bool final) const {
+        if (finalCritic.empty()) throw std::logic_error("Enable critic training before requesting critic inputs");
+        py::array_t<std::int16_t> out({n, CRITIC_W});
+        auto *data = out.mutable_data();
+        if (final) {
+            for (int i = 0; i < n; ++i) {
+                auto *row = data + i * CRITIC_W;
+                if (truncated.data()[i]) std::copy_n(finalCritic.data() + i * CRITIC_W, CRITIC_W, row);
+                else std::fill_n(row, CRITIC_W, 0);
+            }
+        } else {
+            py::gil_scoped_release nogil;
+#pragma omp parallel for num_threads(threads) schedule(static)
+            for (int i = 0; i < n; ++i) writeCritic(envs[i], data + i * CRITIC_W);
+        }
+        return out;
+    }
+
     void reset(const std::vector<std::uint64_t> &seeds) {
         if (static_cast<int>(seeds.size()) != n) throw std::invalid_argument("need one seed per env");
         for (auto &bucket : combatPool) bucket.clear();
@@ -390,6 +482,12 @@ struct VecEnv {
                 if (over || cut) {
                     term[i] = over; trunc[i] = cut; w[i] = e.won();
                     e.observe(finalObs.mutable_data(i, 0));
+                    if (cut && !finalCritic.empty()) {
+                        writeCritic(e, finalCritic.data() + i * CRITIC_W);
+                        auto *legal = finalCriticMask.mutable_data(i, 0);
+                        e.mask(legal);
+                        e.actionPreviews(finalCriticPreviews.mutable_data(i, 0, 0), legal);
+                    }
                     e.episode.truncated = cut;
                     if (record) finished[i].push_back(e);   // nothing to report without the log
                     if (practiceBossFraction >= 0.0) finishedPractice[i] = std::move(activePractice[i]);
@@ -459,6 +557,12 @@ PYBIND11_MODULE(sts_env, m) {
     m.attr("OBS_SIZE") = OBS_SIZE;
     m.attr("OBS_VERSION") = OBS_VERSION;
     m.attr("N_ACTIONS") = N_ACTIONS;
+    m.attr("CRITIC_INPUT_W") = VecEnv::CRITIC_W;
+    m.attr("CRITIC_INPUT_VERSION") = VecEnv::CRITIC_VERSION;
+    m.attr("CRITIC_INPUT_LAYOUT") = py::make_tuple(VecEnv::CRITIC_DRAW, VecEnv::CRITIC_MOVES,
+                                                 VecEnv::CRITIC_ENCOUNTERS, 3 * VecEnv::CRITIC_EVENT_POOL,
+                                                 5 * VecEnv::CRITIC_RELIC_POOL);
+    m.attr("CRITIC_MOVE_NAMES") = names(monsterMoveStrings);
     m.attr("N_CHOICES") = N_CHOICES;
     m.attr("ACT_PLAY") = ACT_PLAY;
     m.attr("ACT_POTION") = ACT_POTION;
@@ -613,6 +717,10 @@ PYBIND11_MODULE(sts_env, m) {
         .def("reset", &VecEnv::reset)
         .def("step", &VecEnv::step)
         .def("action_previews", &VecEnv::actionPreviews)
+        .def("enable_critic_training", &VecEnv::enableCriticTraining)
+        .def("critic_inputs", &VecEnv::criticInputs, py::arg("final") = false)
+        .def_readonly("final_critic_mask", &VecEnv::finalCriticMask)
+        .def_readonly("final_critic_previews", &VecEnv::finalCriticPreviews)
         .def("pop_episodes", &VecEnv::popEpisodes)
         .def("configure_practice", &VecEnv::configurePractice)
         .def("configure_practice_sampling", &VecEnv::configurePracticeSampling)
