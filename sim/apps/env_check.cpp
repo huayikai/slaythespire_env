@@ -250,12 +250,15 @@ void checkEventOffers() {
     }
 
     env.gc.curEvent = Event::WORLD_OF_GOOP;
+    env.gc.gold = 100;
+    const auto optionGold = OBS_CHOICES + CHOICE_W + CHOICE_EVENT;
     env.gc.info.goldLoss = 20;
-    Frame other;
-    const auto before = frameHash(env, frame);
+    env.observe(frame.obs.data());
+    const auto firstCost = frame.obs[optionGold];
     env.gc.info.goldLoss = 50;
-    if (before != frameHash(env, other)) {
-        fail("World of Goop: the unrevealed amount of the gold loss must stay hidden");
+    env.observe(frame.obs.data());
+    if (firstCost != -20 || frame.obs[optionGold] != -50 || !frame.obs[OBS_CHOICES + CHOICE_W + 5]) {
+        fail("World of Goop: the Leave It option must show its rolled gold cost");
     }
 }
 

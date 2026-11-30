@@ -221,6 +221,7 @@ void putEventOffer(float *q, const GameContext &gc, int option) {
             break;
         case Event::WORLD_OF_GOOP:
             if (option == 0) { gold = 75; hp = -11; }
+            if (option == 1) gold = -info.goldLoss;
             break;
         default:
             break;

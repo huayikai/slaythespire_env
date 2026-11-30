@@ -1102,7 +1102,7 @@ void ConsoleSimulator::printEventActions(std::ostream &os) const {
 
         case Event::WORLD_OF_GOOP: {
             os << "0: [Gather Gold] Gain 75 Gold. Lose 11 HP.\n";
-            os << "1: [Leave It] Lose some gold.\n";
+            os << "1: [Leave It] Lose " << gc->info.goldLoss << " Gold.\n";
             break;
         }
 
