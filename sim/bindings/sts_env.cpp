@@ -165,7 +165,7 @@ struct VecEnv {
     std::vector<std::uint64_t> nextSeed;
     std::vector<std::vector<Env>> finished;   // per slot, ended runs not yet popped
     py::array_t<float> obs, finalObs;
-    static constexpr int CRITIC_VERSION = 2;
+    static constexpr int CRITIC_VERSION = 3;
     static constexpr int CRITIC_DRAW = 2 * MAX_PILE;
     static constexpr int CRITIC_MOVES = 5;
     static constexpr int CRITIC_ENCOUNTERS = 16 + 10 + 2;
@@ -417,10 +417,11 @@ struct VecEnv {
         const std::vector<RelicId> *pools[] = {&g.commonRelicPool, &g.uncommonRelicPool, &g.rareRelicPool,
                                               &g.shopRelicPool, &g.bossRelicPool};
         for (int i = 0; i < 5; ++i) {
-            // Most tiers consume from the back; boss relics consume from the front.
+            // Preserve the stored order: combat rewards and boss chests draw from
+            // the front, while shops draw from the back of their requested pool.
             const auto &pool = *pools[i];
             for (int k = 0; k < static_cast<int>(pool.size()) && k < CRITIC_RELIC_POOL; ++k)
-                relics[i * CRITIC_RELIC_POOL + k] = static_cast<int>(pool[i == 4 ? k : pool.size() - 1 - k]) + 1;
+                relics[i * CRITIC_RELIC_POOL + k] = static_cast<int>(pool[k]) + 1;
         }
     }
 

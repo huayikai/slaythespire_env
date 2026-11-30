@@ -45,6 +45,24 @@ def run_vec(n: int, steps: int, asc: int, threads: int, characters=None):
     return obs, acts, dones, finals, eps
 
 
+def check_critic_relic_order():
+    env = sts_env.VecEnv(1, 0, 1)
+    env.enable_critic_training()
+    env.reset([3109438970169009266])
+    *prefix, relics = sts_env.CRITIC_INPUT_LAYOUT
+    start, width = sum(prefix), relics // 5
+    common = env.critic_inputs()[0, start:start + width]
+    first = sts_env.RELIC_NAMES.index('Akabeko') + 1
+    assert common[0] == first
+    assert env.step(np.array([sts_env.ACT_CHOOSE + 1], dtype=np.int32)) == 0
+    offset, rows, stride = sts_env.OBS_LAYOUT['relics']
+    assert first in env.obs[0, offset:offset + rows * stride:stride]
+    after = env.critic_inputs()[0, start:start + width]
+    np.testing.assert_array_equal(after[:-1], common[1:])
+    assert after[-1] == 0
+    print('critic relic order: Neow consumes the first common relic')
+
+
 def check_practice():
     settings = dict(n=4, max_steps=64, copy=True)
     mixed = StsVecEnv(**settings, threads=1, practice_slots=2, practice_pool_capacity=8)
@@ -123,6 +141,7 @@ def main() -> int:
     args = ap.parse_args()
     n, steps, asc = args.n, args.steps, args.asc
     fails = 0
+    check_critic_relic_order()
 
     # thread parity: 1 thread vs 8
     o1, a1, d1, f1, e1 = run_vec(n, steps, asc, 1)

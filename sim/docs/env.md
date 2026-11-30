@@ -175,7 +175,7 @@ differs from sim slots are still omitted.
 ## Training-only critic inputs
 
 `VecEnv.enable_critic_training()` enables `critic_inputs()`. These arrays are separate from
-`observe()`, the action mask and public previews. Layout version 2 exposes a fixed-width int16
+`observe()`, the action mask and public previews. Layout version 3 exposes a fixed-width int16
 row with block widths in `CRITIC_INPUT_LAYOUT`: true draw order (ID and upgrade), next monster
 move IDs by combat slot, remaining normal and elite encounter queues plus the act's bosses,
 three remaining event pools, and five ordered relic pools. Zero means absent. Move IDs are
@@ -185,6 +185,8 @@ The move block is a conditional result of ending the current turn on a disposabl
 copy. Slots are empty if the current decision cannot end the turn, the next turn has not been
 reached, or the enemy is no longer present. Event pools are unordered eligibility candidates
 and future acts' encounter queues are generated only on entering those acts.
+Relic pools are in stored order. For example, elite rewards and boss chests draw from the
+front, while shops request items from the back.
 `critic_inputs(final=True)` returns rows for time-limit truncations before auto-reset.
 
 ## Checks (`build/core/Release/sts_env_check.exe`, `python -m sts_rl.check_env`)
