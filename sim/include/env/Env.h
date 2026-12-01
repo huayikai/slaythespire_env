@@ -22,8 +22,9 @@ namespace sts::env {
     constexpr int N_CHOICES = 64;
     constexpr int ACT_CONFIRM = ACT_CHOOSE + N_CHOICES;   // confirm a multi card select (combat hand select of many)
     constexpr int N_ACTIONS = ACT_CONFIRM + 1;
-    constexpr int ACTION_PREVIEW_VERSION = 1;
-    constexpr int ACTION_PREVIEW_W = 5; // available, direct enemy HP loss, HP depleted, card block, unblocked intent damage
+    constexpr int ACTION_PREVIEW_VERSION = 2;
+    // available, single_hit_dmg, hits, total_hp_loss, kills, block_gained, self_hp_loss, energy_gain, draw_cards, end_turn_hp_loss, post_turn_hp
+    constexpr int ACTION_PREVIEW_W = 11;
 
     // Choice kinds (observation, choice block).
     enum class ChoiceKind : std::uint8_t {
@@ -37,11 +38,11 @@ namespace sts::env {
     constexpr int OBS_MAP = OBS_RELICS + MAX_RELICS * RELIC_W, MAP_W = 2, N_MAP = 15 * 7 * MAP_W;
     constexpr int OBS_CHOICES = OBS_MAP + N_MAP, CHOICE_EVENT = 6, CHOICE_W = CHOICE_EVENT + 7;
     constexpr int OBS_DECK = OBS_CHOICES + N_CHOICES * CHOICE_W, MAX_DECK = 96, CARD_W = 3;
-    constexpr int OBS_PLAYER = OBS_DECK + MAX_DECK * CARD_W, N_PLAYER_BASE = 12;
+    constexpr int OBS_PLAYER = OBS_DECK + MAX_DECK * CARD_W, N_PLAYER_BASE = 15;
     constexpr int N_PLAYER_STATUS = static_cast<int>(PlayerStatus::THE_BOMB) + 1;
     constexpr int OBS_MONSTERS = OBS_PLAYER + N_PLAYER_BASE + N_PLAYER_STATUS;
     constexpr int N_MONSTER_STATUS = static_cast<int>(MonsterStatus::STASIS) + 1;
-    constexpr int MONSTER_BASE = 10, MONSTER_W = MONSTER_BASE + N_MONSTER_STATUS;
+    constexpr int MONSTER_BASE = 12, MONSTER_W = MONSTER_BASE + N_MONSTER_STATUS;
     constexpr int OBS_HAND = OBS_MONSTERS + 5 * MONSTER_W, HAND_W = 7;
     constexpr int MAX_PILE = CardManager::MAX_GROUP_SIZE;
     constexpr int OBS_DRAW = OBS_HAND + 10 * HAND_W;          // canonical order of the visible draw pile contents
@@ -52,7 +53,7 @@ namespace sts::env {
     constexpr int CLASS_DEFECT = CLASS_SILENT + 13;   // 56..61: Defect powers without a PlayerStatus entry
     constexpr int CLASS_WATCHER = CLASS_DEFECT + 6;   // 62..63: Mental Fortress, Rushdown amounts
     constexpr int OBS_SIZE = OBS_CLASS + N_CLASS;
-    constexpr int OBS_VERSION = 4;
+    constexpr int OBS_VERSION = 5;
 
     // ---- Episode log (observability): what happened in the run, kept as the env steps. Not part of the observation.
 
@@ -135,6 +136,9 @@ namespace sts::env {
         std::shared_ptr<const GameContext> combatStart;
         bool practice = false;
         int practiceStartHp = 0;
+        bool loopCut = false;                 // AlphaDefect-style same-turn loop cutoff (default off)
+        int stallTurns = 0;                   // AlphaDefect-style cross-turn no-progress loss (0 = off)
+        bool stalled = false;                 // set when stallTurns ended the current run/fight
         bool resetPractice(const GameContext &snapshot, std::uint64_t seed);
 
         void reset(std::uint64_t seed, int ascension, bool finalActAvailable = true,
@@ -153,13 +157,34 @@ namespace sts::env {
         [[nodiscard]] bool isValid(int action) const;
         bool step(int action);                            // false (state unchanged) if the action is not valid
         void observe(float *out) const;                   // OBS_SIZE floats
+        void observe(float *out, const std::uint8_t *valid) const;
         void actionPreviews(float *out, const std::uint8_t *valid) const;
+        [[nodiscard]] int endTurnUnblockedDamage() const;
 
         // The sim action a choice index stands for on the current out-of-combat screen (bits = -1: none).
         [[nodiscard]] search::GameAction choiceAction(int i) const;
         [[nodiscard]] int choiceCount() const;
 
     private:
+        struct LoopEntry {
+            std::uint64_t sigHash = 0;
+            int enemyTotal = 0;
+            int energy = 0;
+            int block = 0;
+            int run = 0;
+            bool grew = false;
+        };
+        std::vector<LoopEntry> loopSeen;
+        int loopTurn = -1;
+        bool loopCutTriggered = false;
+        int stallTurn = -1;
+        int stallRun = 0;
+        int stallMinHp = 0;
+        std::array<bool, 5> stallAlive{};
+        std::array<int, 5> stallMaxHp{};
+        void resetCombatGuards();
+        void updateCombatGuards();
+
         // deck / relic state at the last out-of-combat point, for the episode log's diffs
         fixed_list<Card, Deck::MAX_SIZE> lastDeck;
         std::vector<RelicId> lastRelics;

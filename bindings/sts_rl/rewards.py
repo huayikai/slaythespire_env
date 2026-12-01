@@ -48,6 +48,23 @@ class RewardConfig:
     step: float = 0.0          # per env step (negative = time pressure)
     progress_score: float = 0.0  # scale of immediate floor, elite and Act 1-3 boss points
     combat_hp_loss: float = 0.0  # penalty weight per point of net HP lost during combat
+    act1_boss: float = 0.0     # AlphaDefect milestone: Act 1 boss cleared
+    act2_boss: float = 0.0     # AlphaDefect milestone: Act 2 boss cleared
+    act3_boss: float = 0.0     # AlphaDefect milestone: Act 3 boss (or A20 first Act 3 boss) cleared
+    act3_boss2: float = 0.0    # AlphaDefect milestone: A20 second Act 3 boss cleared
+
+    @classmethod
+    def alphadefect(cls, act1_boss: float = 0.5, heart: float = 2.0) -> "RewardConfig":
+        """AlphaDefect Ironclad milestone rewards (no HP shaping, no potion discard penalty)."""
+        return cls(
+            win=2.0,
+            heart=heart,
+            floor=0.02,
+            act1_boss=act1_boss,
+            act2_boss=0.5,
+            act3_boss=1.5,
+            act3_boss2=2.0,
+        )
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -60,9 +77,9 @@ class RewardConfig:
         floors = np.maximum(a[:, G_FLOOR] - b[:, G_FLOOR], 0)
         if self.floor:
             r += self.floor * floors
-        if self.progress_score:
-            if actions is None:
-                raise ValueError("progress_score requires the actions used for this transition")
+        need_fight = bool(self.progress_score or self.combat or self.elite or self.boss
+                          or self.act1_boss or self.act2_boss or self.act3_boss or self.act3_boss2)
+        if need_fight:
             battle = b[:, G_IN_BATTLE] > 0
             boss = b[:, G_ROOM] == ROOM_BOSS
             act = b[:, G_ACT]
@@ -70,18 +87,35 @@ class RewardConfig:
             boss_handoff = (boss & (act == 3) & (b[:, G_ASCENSION] == 20) & (a[:, G_ACT] == 3)
                             & (a[:, G_IN_BATTLE] > 0) & (a[:, G_ROOM] == ROOM_BOSS) & (floors > 0))
             won_fight = battle & ((a[:, G_IN_BATTLE] == 0) | boss_handoff) & ~lost & (a[:, G_HP] > 0)
-            use_potion = (actions >= native.ACT_POTION) & (actions < native.ACT_DISCARD)
-            slot = np.clip((actions - native.ACT_POTION) // 5, 0, 4)
-            escaped = use_potion & (before[:, G_POTIONS][np.arange(len(before)), slot] == SMOKE_BOMB)
-            in_main_acts = (act >= 1) & (act <= 3)
+            if actions is not None:
+                use_potion = (actions >= native.ACT_POTION) & (actions < native.ACT_DISCARD)
+                slot = np.clip((actions - native.ACT_POTION) // 5, 0, 4)
+                escaped = use_potion & (before[:, G_POTIONS][np.arange(len(before)), slot] == SMOKE_BOMB)
+            elif self.progress_score:
+                raise ValueError("progress_score requires the actions used for this transition")
+            else:
+                escaped = np.zeros(len(before), dtype=bool)
+            clean_win = won_fight & ~escaped
             elite = b[:, G_ROOM] == ROOM_ELITE
-            points = 5 * floors + (won_fight & ~escaped & in_main_acts) * act * (10 * elite + 50 * boss)
-            r += self.progress_score * points
-        if self.combat or self.elite or self.boss:
-            won_fight = (b[:, G_IN_BATTLE] > 0) & (a[:, G_IN_BATTLE] == 0) & ~lost & (a[:, G_HP] > 0)
-            room = b[:, G_ROOM]
-            r += won_fight * np.where(room == ROOM_ELITE, self.elite, np.where(room == ROOM_BOSS, self.boss,
-                                                                               self.combat))
+            if self.progress_score:
+                in_main_acts = (act >= 1) & (act <= 3)
+                points = 5 * floors + (clean_win & in_main_acts) * act * (10 * elite + 50 * boss)
+                r += self.progress_score * points
+            if self.combat or self.elite or self.boss:
+                r += clean_win * np.where(elite, self.elite, np.where(boss, self.boss, self.combat))
+            if self.act1_boss:
+                r += self.act1_boss * (clean_win & boss & (act == 1))
+            if self.act2_boss:
+                r += self.act2_boss * (clean_win & boss & (act == 2))
+            if self.act3_boss or self.act3_boss2:
+                act3_boss_win = clean_win & boss & (act == 3)
+                a20 = b[:, G_ASCENSION] == 20
+                if self.act3_boss:
+                    # Pays on A0-19 single Act 3 boss win, or A20 first Act 3 boss handoff.
+                    r += self.act3_boss * (act3_boss_win & (~a20 | boss_handoff))
+                if self.act3_boss2:
+                    # Pays on A20 second Act 3 boss win.
+                    r += self.act3_boss2 * (act3_boss_win & a20 & ~boss_handoff)
         if self.act:
             r += self.act * np.maximum(a[:, G_ACT] - b[:, G_ACT], 0)
         if self.combat_hp_loss:

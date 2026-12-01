@@ -66,6 +66,8 @@ def decode(obs) -> dict:
             "hp": int(p[0]), "max_hp": int(p[1]), "block": int(p[2]), "energy": int(p[3]), "turn": int(p[4]),
             "energy_per_turn": int(p[8]), "cards_played": int(p[9]),
             "attacks_played": int(p[10]), "cards_discarded": int(p[11]),
+            "skills_played": int(p[12]), "orange_pellets_mask": int(p[13]),
+            "last_targeted_monster": int(p[14]),
             "status": {N.PLAYER_STATUS_NAMES[i]: int(p[nb + i]) for i in range(1, len(p) - nb) if p[nb + i]},
         }
         mons = []
@@ -77,6 +79,10 @@ def decode(obs) -> dict:
                  "block": int(q[3]), "dead": bool(q[4]), "intent": _name(N.INTENT_NAMES, q[7]) if q[7] else None}
             if q[9]:
                 m["damage"] = f"{int(q[8])}x{int(q[9])}" if q[9] > 1 else str(int(q[8]))
+            if int(q[10]) > 0 and int(q[10]) < len(N.CRITIC_MOVE_NAMES):
+                m["prev_move"] = N.CRITIC_MOVE_NAMES[int(q[10])]
+            if int(q[11]):
+                m["misc_info"] = int(q[11])
             m["status"] = {N.MONSTER_STATUS_NAMES[k]: int(q[mb + k]) for k in range(len(q) - mb) if q[mb + k]}
             mons.append(m)
         out["monsters"] = mons

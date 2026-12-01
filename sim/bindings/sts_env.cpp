@@ -84,6 +84,7 @@ py::dict episodeDict(const Env &e) {
     o["won"] = e.won();
     o["lost"] = gc.outcome == GameOutcome::PLAYER_LOSS;
     o["truncated"] = ep.truncated;
+    o["stalled"] = e.stalled;
     o["steps"] = e.steps;
     o["floor"] = gc.floorNum;
     o["act"] = gc.act;
@@ -191,17 +192,24 @@ struct VecEnv {
         int wins = 0;
     };
     // Keep recent starts independently for each act and room tier.
+    struct CriticMoveCache {
+        std::uint64_t key = 0;
+        bool valid = false;
+        std::array<std::int16_t, CRITIC_MOVES> moves{};
+    };
+    mutable std::vector<CriticMoveCache> criticMoveCache;
     std::array<std::deque<std::shared_ptr<PracticeSnapshot>>, 12> combatPool;
     std::vector<std::shared_ptr<PracticeSnapshot>> activePractice, finishedPractice;
 
     // characters: None (all Ironclad), one character for every slot, or a list of n (any mix).
     VecEnv(int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &characters,
-           double startShare, int startMax, double thinShare)
+           double startShare, int startMax, double thinShare, bool loopCut = false, int stallTurns = 0)
         : n(n), asc(asc), threads(threads), maxSteps(maxSteps), finalAct(finalAct), record(record),
           startShare(startShare), startMax(startMax), thinShare(thinShare),
           chars(n, CharacterClass::IRONCLAD), envs(n), nextSeed(n), finished(n), obs({n, OBS_SIZE}),
           finalObs({n, OBS_SIZE}), mask({n, N_ACTIONS}), terminated(shape1(n)), truncated(shape1(n)), won(shape1(n)),
-          floor(shape1(n)), seed(shape1(n)), character(shape1(n)), practice(shape1(n)), runSlots(n) {
+          floor(shape1(n)), seed(shape1(n)), character(shape1(n)), practice(shape1(n)), runSlots(n),
+          criticMoveCache(n) {
         if (py::isinstance<py::list>(characters) || py::isinstance<py::tuple>(characters)) {
             const auto seq = characters.cast<py::sequence>();
             if (static_cast<int>(seq.size()) != n) throw std::invalid_argument("need one character per env");
@@ -210,12 +218,17 @@ struct VecEnv {
             std::fill(chars.begin(), chars.end(), toCharacter(characters));
         }
         for (int i = 0; i < n; ++i) character.mutable_data()[i] = static_cast<std::uint8_t>(chars[i]);
-        for (auto &e : envs) e.record = record;
+        for (auto &e : envs) {
+            e.record = record;
+            e.loopCut = loopCut;
+            e.stallTurns = stallTurns;
+        }
     }
 
     void refresh(int i) {
-        envs[i].observe(obs.mutable_data(i, 0));
-        envs[i].mask(mask.mutable_data(i, 0));
+        auto *m = mask.mutable_data(i, 0);
+        envs[i].mask(m);
+        envs[i].observe(obs.mutable_data(i, 0), m);
         floor.mutable_data()[i] = envs[i].gc.floorNum;
         seed.mutable_data()[i] = envs[i].episode.seed;
         practice.mutable_data()[i] = envs[i].practice;
@@ -362,14 +375,38 @@ struct VecEnv {
         const auto *valid = mask.data();
         {
             py::gil_scoped_release nogil;
+#pragma omp parallel for num_threads(threads) schedule(static)
             for (int i = 0; i < n; ++i)
                 envs[i].actionPreviews(data + i * N_ACTIONS * ACTION_PREVIEW_W, valid + i * N_ACTIONS);
         }
         return out;
     }
 
+    static std::uint64_t criticMoveKey(const Env &e) {
+        auto mix = [](std::uint64_t h, std::uint64_t v) { return (h ^ v) * 1099511628211ULL; };
+        std::uint64_t h = 14695981039346656037ULL;
+        h = mix(h, e.episode.seed);
+        h = mix(h, static_cast<std::uint64_t>(e.gc.floorNum));
+        h = mix(h, static_cast<std::uint64_t>(e.bc.turn));
+        h = mix(h, static_cast<std::uint64_t>(e.bc.aiRng.counter));
+        h = mix(h, e.bc.aiRng.seed0);
+        h = mix(h, static_cast<std::uint64_t>(e.bc.player.curHp));
+        h = mix(h, static_cast<std::uint64_t>(e.bc.player.block));
+        h = mix(h, static_cast<std::uint64_t>(e.bc.monsters.monsterCount));
+        for (int i = 0; i < e.bc.monsters.monsterCount && i < 5; ++i) {
+            const auto &m = e.bc.monsters.arr[i];
+            h = mix(h, static_cast<std::uint64_t>(m.id));
+            h = mix(h, static_cast<std::uint64_t>(m.curHp));
+            h = mix(h, static_cast<std::uint64_t>(m.block));
+            h = mix(h, static_cast<std::uint64_t>(m.miscInfo));
+            h = mix(h, static_cast<std::uint64_t>(m.moveHistory[0]));
+            h = mix(h, m.statusBits);
+        }
+        return h;
+    }
+
     // Separate from all public observations and previews. Only the learner requests it.
-    static void writeCritic(const Env &e, std::int16_t *out) {
+    static void writeCritic(const Env &e, std::int16_t *out, CriticMoveCache *cache = nullptr) {
         std::fill_n(out, CRITIC_W, 0);
         if (e.inBattle) {
             const auto &draw = e.bc.cards.drawPile;
@@ -379,17 +416,29 @@ struct VecEnv {
                 out[2 * i + 1] = card.upgraded;
             }
             if (e.isValid(ACT_END_TURN)) {
-                // STS1 rolls during enemy turns, with scripted moves and extra RNG draws.
-                // Advance a disposable combat copy through the real turn scheduler.
-                auto trial = e.bc;
-                search::Action(search::ActionType::END_TURN).execute(trial);
-                if (!trial.isBattleOver && trial.turn > e.bc.turn) {
-                    for (int i = 0; i < CRITIC_MOVES && i < e.bc.monsters.monsterCount
-                                    && i < trial.monsters.monsterCount; ++i) {
-                        const auto &before = e.bc.monsters.arr[i];
-                        const auto &after = trial.monsters.arr[i];
-                        if (before.id == after.id && !after.isDeadOrEscaped())
-                            out[CRITIC_DRAW + i] = static_cast<int>(after.moveHistory[0]);
+                const std::uint64_t key = cache ? criticMoveKey(e) : 0;
+                if (cache && cache->valid && cache->key == key) {
+                    std::copy_n(cache->moves.data(), CRITIC_MOVES, out + CRITIC_DRAW);
+                } else {
+                    // STS1 rolls during enemy turns, with scripted moves and extra RNG draws.
+                    // Advance a disposable combat copy through the real turn scheduler.
+                    std::array<std::int16_t, CRITIC_MOVES> moves{};
+                    auto trial = e.bc;
+                    search::Action(search::ActionType::END_TURN).execute(trial);
+                    if (!trial.isBattleOver && trial.turn > e.bc.turn) {
+                        for (int i = 0; i < CRITIC_MOVES && i < e.bc.monsters.monsterCount
+                                        && i < trial.monsters.monsterCount; ++i) {
+                            const auto &before = e.bc.monsters.arr[i];
+                            const auto &after = trial.monsters.arr[i];
+                            if (before.id == after.id && !after.isDeadOrEscaped())
+                                moves[i] = static_cast<std::int16_t>(after.moveHistory[0]);
+                        }
+                    }
+                    std::copy_n(moves.data(), CRITIC_MOVES, out + CRITIC_DRAW);
+                    if (cache) {
+                        cache->key = key;
+                        cache->moves = moves;
+                        cache->valid = true;
                     }
                 }
             }
@@ -444,7 +493,7 @@ struct VecEnv {
         } else {
             py::gil_scoped_release nogil;
 #pragma omp parallel for num_threads(threads) schedule(static)
-            for (int i = 0; i < n; ++i) writeCritic(envs[i], data + i * CRITIC_W);
+            for (int i = 0; i < n; ++i) writeCritic(envs[i], data + i * CRITIC_W, &criticMoveCache[i]);
         }
         return out;
     }
@@ -452,6 +501,7 @@ struct VecEnv {
     void reset(const std::vector<std::uint64_t> &seeds) {
         if (static_cast<int>(seeds.size()) != n) throw std::invalid_argument("need one seed per env");
         for (auto &bucket : combatPool) bucket.clear();
+        for (auto &c : criticMoveCache) c.valid = false;
         std::fill(activePractice.begin(), activePractice.end(), nullptr);
         std::fill(finishedPractice.begin(), finishedPractice.end(), nullptr);
         for (int i = 0; i < n; ++i) {
@@ -527,6 +577,7 @@ struct VecEnv {
                     d["source_seed"] = e.gc.seed;
                     d["won"] = e.won();
                     d["truncated"] = e.episode.truncated;
+                    d["stalled"] = e.stalled;
                     d["escaped"] = e.bc.smoked;
                     d["act"] = e.gc.act;
                     d["floor"] = e.gc.floorNum;
@@ -703,6 +754,9 @@ PYBIND11_MODULE(sts_env, m) {
         .def("clone", [](const Env &e) { return Env(e); })
         .def("episode", &episodeDict, "the run so far: episode log + current state")
         .def_readwrite("record", &Env::record)
+        .def_readwrite("loop_cut", &Env::loopCut)
+        .def_readwrite("stall_turns", &Env::stallTurns)
+        .def_property_readonly("stalled", [](const Env &e) { return e.stalled; })
         .def_property_readonly("done", &Env::done)
         .def_property_readonly("won", &Env::won)
         .def_property_readonly("lost", [](const Env &e) { return e.gc.outcome == GameOutcome::PLAYER_LOSS; })
@@ -712,9 +766,10 @@ PYBIND11_MODULE(sts_env, m) {
         .def_property_readonly("steps", [](const Env &e) { return e.steps; });
 
     py::class_<VecEnv>(m, "VecEnv")
-        .def(py::init<int, int, int, std::int64_t, bool, bool, const py::object &, double, int, double>(), py::arg("n"), py::arg("ascension"),
+        .def(py::init<int, int, int, std::int64_t, bool, bool, const py::object &, double, int, double, bool, int>(), py::arg("n"), py::arg("ascension"),
              py::arg("threads") = 1, py::arg("max_steps") = 0, py::arg("final_act") = true, py::arg("record") = true,
-             py::arg("characters") = py::none(), py::arg("start_share") = 0.0, py::arg("start_max") = 0, py::arg("thin_share") = 0.0)
+             py::arg("characters") = py::none(), py::arg("start_share") = 0.0, py::arg("start_max") = 0, py::arg("thin_share") = 0.0,
+             py::arg("loop_cut") = false, py::arg("stall_turns") = 0)
         .def("reset", &VecEnv::reset)
         .def("step", &VecEnv::step)
         .def("action_previews", &VecEnv::actionPreviews)

@@ -7,6 +7,7 @@
 #include <iterator>
 #include <random>
 
+#include "constants/CardFacts.h"
 #include "constants/MonsterIntents.h"
 #include "sim/search/Action.h"
 
@@ -85,6 +86,20 @@ int multiRange(const BattleContext &bc) {
 void putCard(float *p, CardId id, bool upgraded) {
     p[0] = id1(static_cast<int>(id));
     p[1] = upgraded ? 1.0f : 0.0f;
+}
+
+int publicMonsterMisc(const Monster &m) {
+    // Louse and Darkling store their hidden spawn-rolled attack damage in miscInfo before attacking.
+    if (m.id == MonsterId::GREEN_LOUSE || m.id == MonsterId::RED_LOUSE || m.id == MonsterId::DARKLING) {
+        return 0;
+    }
+    return m.miscInfo;
+}
+
+std::uint64_t fnvMix(std::uint64_t h, std::uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
 }
 
 // Advertised amounts and offered items, without reading hidden outcomes.
@@ -274,6 +289,8 @@ std::vector<CardId> Env::randomStartCards(std::uint64_t seed, CharacterClass cha
 void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, CharacterClass character,
                 const std::vector<CardId> &startCards, bool startThin) {
     practice = false;
+    stalled = false;
+    resetCombatGuards();
     combatStart.reset();
     gc = GameContext(character, seed, ascension);
     gc.setFinalActAvailable(finalActAvailable);
@@ -320,15 +337,137 @@ bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed) {
     if (bc.outcome != Outcome::UNDECIDED) return false;
     inBattle = true;
     practice = true;
+    stalled = false;
     practiceStartHp = snapshot.curHp;
     steps = 0;
     multiSel.clear();
     qualityTurn = -1;
+    resetCombatGuards();
+    updateCombatGuards();
     episode = Episode();
     episode.seed = seed;
     episode.character = gc.cc;
     episode.ascension = gc.ascension;
     return true;
+}
+
+void Env::resetCombatGuards() {
+    loopSeen.clear();
+    loopTurn = -1;
+    loopCutTriggered = false;
+    stallTurn = -1;
+    stallRun = 0;
+    stallMinHp = 0;
+    stallAlive.fill(false);
+    stallMaxHp.fill(0);
+}
+
+void Env::updateCombatGuards() {
+    if (!inBattle || bc.outcome != Outcome::UNDECIDED) {
+        loopCutTriggered = false;
+        return;
+    }
+    if (bc.inputState != InputState::PLAYER_NORMAL) {
+        loopCutTriggered = false;
+        return;
+    }
+    if (stallTurns > 0 && bc.turn != stallTurn) {
+        int totalHp = 0;
+        std::array<bool, 5> nowAlive{};
+        std::array<int, 5> nowMaxHp{};
+        for (int i = 0; i < bc.monsters.monsterCount && i < 5; ++i) {
+            const auto &m = bc.monsters.arr[i];
+            if (!m.isDeadOrEscaped()) {
+                nowAlive[i] = true;
+                nowMaxHp[i] = m.maxHp;
+                totalHp += std::max(0, m.curHp);
+            }
+        }
+        if (stallTurn < 0) {
+            stallTurn = bc.turn;
+            stallRun = 0;
+            stallMinHp = totalHp;
+            stallAlive = nowAlive;
+            stallMaxHp = nowMaxHp;
+        } else {
+            stallTurn = bc.turn;
+            bool died = false, reshaped = false;
+            for (int i = 0; i < 5; ++i) {
+                if (stallAlive[i] && !nowAlive[i]) died = true;
+                if (nowAlive[i] && (!stallAlive[i] || stallMaxHp[i] != nowMaxHp[i])) reshaped = true;
+            }
+            if (died || totalHp < stallMinHp) {
+                stallRun = 0;
+                stallMinHp = totalHp;
+            } else {
+                ++stallRun;
+                if (reshaped) stallMinHp = totalHp;
+            }
+            stallAlive = nowAlive;
+            stallMaxHp = nowMaxHp;
+            if (stallRun >= stallTurns) {
+                stalled = true;
+                bc.outcome = Outcome::PLAYER_LOSS;
+                loopCutTriggered = false;
+                return;
+            }
+        }
+    }
+    if (!loopCut) {
+        loopCutTriggered = false;
+        return;
+    }
+    if (bc.turn != loopTurn) {
+        loopSeen.clear();
+        loopTurn = bc.turn;
+        loopCutTriggered = false;
+    }
+    std::array<std::uint32_t, 10> handKeys{};
+    const int nHand = std::min<int>(bc.cards.cardsInHand, 10);
+    for (int h = 0; h < nHand; ++h) {
+        const auto &c = bc.cards.hand[h];
+        handKeys[h] = (static_cast<std::uint32_t>(c.id) << 1) | (c.upgraded ? 1U : 0U);
+    }
+    std::sort(handKeys.begin(), handKeys.begin() + nHand);
+    int aliveCount = 0, enemyTotal = 0;
+    for (int i = 0; i < bc.monsters.monsterCount && i < 5; ++i) {
+        const auto &m = bc.monsters.arr[i];
+        if (!m.isDeadOrEscaped()) {
+            ++aliveCount;
+            enemyTotal += std::max(0, m.curHp) + std::max(0, m.block);
+        }
+    }
+    std::uint64_t sig = 14695981039346656037ULL;
+    sig = fnvMix(sig, static_cast<std::uint64_t>(nHand));
+    for (int h = 0; h < nHand; ++h) sig = fnvMix(sig, handKeys[h]);
+    sig = fnvMix(sig, static_cast<std::uint64_t>(bc.player.curHp));
+    sig = fnvMix(sig, static_cast<std::uint64_t>(aliveCount));
+    for (int s = 0; s < bc.potionCapacity && s < 5; ++s) {
+        sig = fnvMix(sig, static_cast<std::uint64_t>(bc.potions[s]));
+    }
+    const int energy = bc.player.energy;
+    const int block = bc.player.block;
+    LoopEntry *entry = nullptr;
+    for (auto &e : loopSeen) {
+        if (e.sigHash == sig) { entry = &e; break; }
+    }
+    int run = 1;
+    bool grew = false;
+    if (entry) {
+        const int tol = std::max(1, entry->enemyTotal / 100);
+        if (std::abs(enemyTotal - entry->enemyTotal) < tol && energy >= entry->energy && block >= entry->block) {
+            run = entry->run + 1;
+            grew = entry->grew || (block > entry->block);
+        }
+        entry->enemyTotal = enemyTotal;
+        entry->energy = energy;
+        entry->block = block;
+        entry->run = run;
+        entry->grew = grew;
+    } else {
+        loopSeen.push_back({sig, enemyTotal, energy, block, 1, false});
+    }
+    loopCutTriggered = (run >= 4) && (!grew || endTurnUnblockedDamage() <= 0);
 }
 
 void Env::afterGameStep() {
@@ -349,6 +488,7 @@ void Env::afterGameStep() {
         bc = BattleContext();
         bc.init(gc);
         inBattle = true;
+        resetCombatGuards();
         if (captureCombatStart && bc.outcome == Outcome::UNDECIDED) {
             combatStart = std::make_shared<const GameContext>(gc);
         }
@@ -366,6 +506,8 @@ void Env::afterGameStep() {
         }
         if (bc.outcome != Outcome::UNDECIDED) {
             afterBattleStep();   // the fight ended during its start (Neow's Lament + Mercury Hourglass): no input
+        } else {
+            updateCombatGuards();
         }
     }
 }
@@ -374,8 +516,12 @@ void Env::afterBattleStep() {
     if (bc.inputState != InputState::CARD_SELECT) {
         multiSel.clear();
     }
+    if (bc.outcome == Outcome::UNDECIDED) {
+        updateCombatGuards();
+    }
     const bool over = bc.outcome != Outcome::UNDECIDED;
     if (practice && over) {
+        resetCombatGuards();
         gc.curHp = std::max<int>(0, bc.player.curHp);
         gc.outcome = bc.outcome == Outcome::PLAYER_VICTORY && !bc.smoked && gc.curHp > 0
             ? GameOutcome::PLAYER_VICTORY : GameOutcome::PLAYER_LOSS;
@@ -387,11 +533,13 @@ void Env::afterBattleStep() {
         f.turns = static_cast<std::int16_t>(bc.turn);
     }
     if (bc.outcome == Outcome::PLAYER_LOSS) {
+        resetCombatGuards();
         gc.outcome = GameOutcome::PLAYER_LOSS;   // the battle state stays for the final observation
         gc.curHp = 0;
         return;
     }
     if (over) {
+        resetCombatGuards();
         bc.exitBattle(gc);
         inBattle = false;
         afterGameStep();
@@ -577,6 +725,9 @@ bool Env::isValid(int a) const {
     }
     if (inBattle) {
         if (bc.outcome != Outcome::UNDECIDED) return false;
+        if (loopCutTriggered && bc.inputState == InputState::PLAYER_NORMAL) {
+            return a == ACT_END_TURN && search::Action(search::ActionType::END_TURN).isValidAction(bc);
+        }
         if (a < ACT_POTION) {
             const int h = (a - ACT_PLAY) / 5, t = (a - ACT_PLAY) % 5;
             if (bc.inputState != InputState::PLAYER_NORMAL || h >= bc.cards.cardsInHand) return false;
@@ -630,6 +781,10 @@ void Env::mask(std::uint8_t *out) const {
         if (bc.inputState == InputState::CARD_SELECT) {
             for (int i = 0; i < N_CHOICES; ++i) out[ACT_CHOOSE + i] = combatChoiceValid(i);
             out[ACT_CONFIRM] = isValid(ACT_CONFIRM);
+            return;
+        }
+        if (loopCutTriggered) {
+            out[ACT_END_TURN] = search::Action(search::ActionType::END_TURN).isValidAction(bc);
             return;
         }
         for (int a = ACT_PLAY; a <= ACT_END_TURN; ++a) out[a] = isValid(a);
@@ -805,6 +960,12 @@ void Env::stepValid(int a) {
 }
 
 void Env::observe(float *out) const {
+    std::uint8_t valid[N_ACTIONS];
+    mask(valid);
+    observe(out, valid);
+}
+
+void Env::observe(float *out, const std::uint8_t *valid) const {
     std::memset(out, 0, sizeof(float) * OBS_SIZE);
 
     // ---- global
@@ -875,8 +1036,6 @@ void Env::observe(float *out) const {
     }
 
     // ---- choices
-    std::uint8_t valid[N_ACTIONS];
-    mask(valid);
     float *c = out + OBS_CHOICES;
     auto choice = [&](int i, ChoiceKind k, float a0 = 0, float a1 = 0, float a2 = 0, float a3 = 0) {
         float *q = c + CHOICE_W * i;
@@ -1118,6 +1277,9 @@ void Env::observe(float *out) const {
     pl[9] = static_cast<float>(p.cardsPlayedThisTurn);
     pl[10] = static_cast<float>(p.attacksPlayedThisTurn);
     pl[11] = static_cast<float>(p.cardsDiscardedThisTurn);
+    pl[12] = static_cast<float>(p.skillsPlayedThisTurn);
+    pl[13] = static_cast<float>(p.orangePelletsCardTypesPlayed.to_ulong());
+    pl[14] = static_cast<float>(p.lastTargetedMonster);
     for (int i = 1; i < N_PLAYER_STATUS; ++i) {
         const auto st = static_cast<PlayerStatus>(i);
         if (!p.hasStatusRuntime(st)) continue;
@@ -1144,6 +1306,8 @@ void Env::observe(float *out) const {
                 q[9] = static_cast<float>(dmg.attackCount);
             }
         }
+        q[10] = static_cast<float>(m.moveHistory[1]);
+        q[11] = static_cast<float>(publicMonsterMisc(m));
         for (int k = static_cast<int>(MonsterStatus::ARTIFACT); k < N_MONSTER_STATUS; ++k) {
             const auto st = static_cast<MonsterStatus>(k);
             if (st == MonsterStatus::STRENGTH) {
@@ -1159,7 +1323,7 @@ void Env::observe(float *out) const {
         const auto &ci = bc.cards.hand[h];
         float *q = out + OBS_HAND + HAND_W * h;
         putCard(q, ci.id, ci.upgraded);
-        q[2] = static_cast<float>(ci.costForTurn);
+        q[2] = ci.isFreeToPlay(bc) ? 0.0f : static_cast<float>(ci.costForTurn);
         bool playable = false;
         for (int t = 0; t < 5 && !playable; ++t) playable = valid[ACT_PLAY + 5 * h + t];
         q[3] = playable ? 1.0f : 0.0f;
@@ -1196,74 +1360,506 @@ void Env::observe(float *out) const {
     putPile(bc.cards.exhaustPile, out + OBS_EXHAUST);
 }
 
+int Env::endTurnUnblockedDamage() const {
+    if (!inBattle || done()) return 0;
+    const auto &p = bc.player;
+    int block = p.block;
+    if (!p.hasStatusRuntime(PlayerStatus::NO_BLOCK)) {
+        if (p.hasRelicRuntime(RelicId::ORICHALCUM) && block == 0) block += 6;
+        if (p.hasStatusRuntime(PlayerStatus::METALLICIZE)) block += p.getStatusRuntime(PlayerStatus::METALLICIZE);
+        if (p.hasStatusRuntime(PlayerStatus::PLATED_ARMOR)) block += p.getStatusRuntime(PlayerStatus::PLATED_ARMOR);
+        if (p.stance == Stance::CALM && p.hasStatusRuntime(PlayerStatus::LIKE_WATER))
+            block += p.getStatusRuntime(PlayerStatus::LIKE_WATER);
+        for (int o = 0; o < p.orbSlots && o < Player::MAX_ORBS; ++o) {
+            if (p.orbs[o] == Orb::FROST) block += p.orbPassive(o);
+        }
+    }
+    const bool intangible = p.hasStatusRuntime(PlayerStatus::INTANGIBLE);
+    const bool hasTorii = p.hasRelicRuntime(RelicId::TORII);
+    const bool hasRod = p.hasRelicRuntime(RelicId::TUNGSTEN_ROD);
+    int buffers = p.hasStatusRuntime(PlayerStatus::BUFFER) ? p.getStatusRuntime(PlayerStatus::BUFFER) : 0;
+    int hpLoss = 0;
+    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+        const auto &m = bc.monsters.arr[t];
+        if (m.isDeadOrEscaped()) continue;
+        const auto intent = getVisibleIntent(m, bc);
+        if (intent == Intent::NONE || intent == Intent::UNKNOWN || intent == Intent::DEBUG) return 1;
+        if (intent <= Intent::ATTACK_DEFEND) {
+            const auto hit = m.getMoveBaseDamage(bc);
+            int perHit = m.calculateDamageToPlayer(bc, hit.damage);
+            if (intangible && perHit > 1) perHit = 1;
+            for (int k = 0; k < hit.attackCount; ++k) {
+                int dmg = perHit;
+                const int absorbed = std::min(block, dmg);
+                block -= absorbed;
+                dmg -= absorbed;
+                if (dmg > 0) {
+                    if (hasTorii && dmg >= 2 && dmg <= 5) dmg = 1;
+                    if (buffers > 0) { --buffers; dmg = 0; }
+                    else if (hasRod) dmg = std::max(0, dmg - 1);
+                    hpLoss += dmg;
+                }
+            }
+        }
+    }
+    return hpLoss;
+}
+
 void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
     std::fill_n(out, N_ACTIONS * ACTION_PREVIEW_W, 0.0f);
     if (!inBattle || bc.inputState != InputState::PLAYER_NORMAL || done()) return;
 
-    const bool hasBoot = bc.player.hasRelicRuntime(RelicId::THE_BOOT);
+    const auto &p = bc.player;
+    const bool hasBoot = p.hasRelicRuntime(RelicId::THE_BOOT);
+    const bool hasKrane = p.hasRelicRuntime(RelicId::PAPER_KRANE);
+    const bool hasTorii = p.hasRelicRuntime(RelicId::TORII);
+    const bool hasRod = p.hasRelicRuntime(RelicId::TUNGSTEN_ROD);
+    const bool hasOrichalcum = p.hasRelicRuntime(RelicId::ORICHALCUM);
+    const bool noBlock = p.hasStatusRuntime(PlayerStatus::NO_BLOCK);
+    const bool intangible = p.hasStatusRuntime(PlayerStatus::INTANGIBLE);
+    const int baseBuffers = p.hasStatusRuntime(PlayerStatus::BUFFER) ? p.getStatusRuntime(PlayerStatus::BUFFER) : 0;
+
+    int passiveEotBlock = 0;
+    if (!noBlock) {
+        if (p.hasStatusRuntime(PlayerStatus::METALLICIZE)) passiveEotBlock += p.getStatusRuntime(PlayerStatus::METALLICIZE);
+        if (p.hasStatusRuntime(PlayerStatus::PLATED_ARMOR)) passiveEotBlock += p.getStatusRuntime(PlayerStatus::PLATED_ARMOR);
+        if (p.stance == Stance::CALM && p.hasStatusRuntime(PlayerStatus::LIKE_WATER))
+            passiveEotBlock += p.getStatusRuntime(PlayerStatus::LIKE_WATER);
+        for (int o = 0; o < p.orbSlots && o < Player::MAX_ORBS; ++o) {
+            if (p.orbs[o] == Orb::FROST) passiveEotBlock += p.orbPassive(o);
+        }
+    }
+
+    int beatOfDeath = 0;
+    int aliveCount = 0;
+    bool unknownIntent = false;
+    std::array<int, 5> monPerHit{};
+    std::array<int, 5> monHits{};
+    std::array<bool, 5> monAlreadyWeak{};
+    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+        const auto &m = bc.monsters.arr[t];
+        if (m.isDeadOrEscaped()) continue;
+        ++aliveCount;
+        if (m.hasStatusInternal(MonsterStatus::BEAT_OF_DEATH))
+            beatOfDeath += m.getStatusInternal(MonsterStatus::BEAT_OF_DEATH);
+        monAlreadyWeak[t] = m.hasStatusInternal(MonsterStatus::WEAK);
+        const auto intent = getVisibleIntent(m, bc);
+        if (intent == Intent::NONE || intent == Intent::UNKNOWN || intent == Intent::DEBUG) {
+            unknownIntent = true;
+        } else if (intent <= Intent::ATTACK_DEFEND) {
+            const auto hit = m.getMoveBaseDamage(bc);
+            monPerHit[t] = m.calculateDamageToPlayer(bc, hit.damage);
+            monHits[t] = hit.attackCount;
+        }
+    }
+
+    int baseHandBurn = 0, regretCount = 0, painCount = 0;
+    for (int h = 0; h < bc.cards.cardsInHand && h < 10; ++h) {
+        const auto &c = bc.cards.hand[h];
+        if (c.id == CardId::BURN) baseHandBurn += c.upgraded ? 4 : 2;
+        else if (c.id == CardId::REGRET) ++regretCount;
+        else if (c.id == CardId::PAIN) ++painCount;
+    }
+    const int combustLoss = p.hasStatusRuntime(PlayerStatus::COMBUST) ? p.combustHpLoss : 0;
+
+    auto predictEndTurn = [&](int immBlock, std::uint8_t killedMask, std::uint8_t weakAddedMask,
+                              int selfHpLoss, bool cardPlayed, int handDelta, int burnRemoved) -> int {
+        if (unknownIntent) return -1;
+        int curBlock = p.block + (noBlock ? 0 : std::max(0, immBlock));
+        int buffers = baseBuffers;
+        int totalLoss = 0;
+        if (selfHpLoss > 0) {
+            int sl = selfHpLoss;
+            if (buffers > 0) { --buffers; sl = 0; }
+            else if (hasRod) sl = std::max(0, sl - 1);
+            totalLoss += sl;
+        }
+        if (cardPlayed && painCount > 0) {
+            for (int k = 0; k < painCount; ++k) {
+                int sl = 1;
+                if (buffers > 0) { --buffers; sl = 0; }
+                else if (hasRod) sl = 0;
+                totalLoss += sl;
+            }
+        }
+        if (cardPlayed && beatOfDeath > 0) {
+            int bd = intangible ? 1 : beatOfDeath;
+            const int absb = std::min(curBlock, bd);
+            curBlock -= absb;
+            bd -= absb;
+            if (bd > 0) {
+                if (buffers > 0) { --buffers; bd = 0; }
+                else if (hasRod) bd = std::max(0, bd - 1);
+                totalLoss += bd;
+            }
+        }
+        if (!noBlock) {
+            if (hasOrichalcum && curBlock == 0) curBlock += 6;
+            curBlock += passiveEotBlock;
+        }
+        // End-of-turn Burn / Regret / Combust
+        const int eotBurn = std::max(0, baseHandBurn - burnRemoved);
+        if (eotBurn > 0) {
+            int b = eotBurn;
+            const int absb = std::min(curBlock, b);
+            curBlock -= absb;
+            b -= absb;
+            if (b > 0) {
+                if (buffers > 0) { --buffers; b = 0; }
+                else if (hasRod) b = std::max(0, b - 1);
+                totalLoss += b;
+            }
+        }
+        if (regretCount > 0) {
+            const int remHand = std::max(0, bc.cards.cardsInHand + handDelta);
+            int reg = regretCount * remHand;
+            if (hasRod) reg = std::max(0, reg - regretCount);
+            totalLoss += reg;
+        }
+        if (combustLoss > 0) {
+            int cl = combustLoss;
+            if (hasRod) cl = std::max(0, cl - 1);
+            totalLoss += cl;
+        }
+        for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+            if (killedMask & (1U << t)) continue;
+            if (monHits[t] <= 0) continue;
+            int perHit = monPerHit[t];
+            if ((weakAddedMask & (1U << t)) && !monAlreadyWeak[t]) {
+                perHit = hasKrane ? (perHit * 60) / 100 : (perHit * 75) / 100;
+            }
+            if (intangible && perHit > 1) perHit = 1;
+            for (int k = 0; k < monHits[t]; ++k) {
+                int dmg = perHit;
+                const int absb = std::min(curBlock, dmg);
+                curBlock -= absb;
+                dmg -= absb;
+                if (dmg > 0) {
+                    if (hasTorii && dmg >= 2 && dmg <= 5) dmg = 1;
+                    if (buffers > 0) { --buffers; dmg = 0; }
+                    else if (hasRod) dmg = std::max(0, dmg - 1);
+                    totalLoss += dmg;
+                }
+            }
+        }
+        return totalLoss;
+    };
+
+    auto applyHitsToMonster = [&](const Monster &m, int perHitDmg, int nHits, bool isAttack) -> int {
+        if (m.isDeadOrEscaped() || perHitDmg <= 0 || nHits <= 0) return 0;
+        int mBlock = m.block;
+        int mHp = std::max(0, m.curHp);
+        int invLeft = m.hasStatusInternal(MonsterStatus::INVINCIBLE) ? m.getStatusInternal(MonsterStatus::INVINCIBLE) : 999999;
+        const bool mIntangible = m.hasStatusInternal(MonsterStatus::INTANGIBLE);
+        int totalHpLoss = 0;
+        for (int k = 0; k < nHits && mHp > 0 && invLeft > 0; ++k) {
+            int d = mIntangible ? std::min(1, perHitDmg) : perHitDmg;
+            const int absb = std::min(mBlock, d);
+            mBlock -= absb;
+            d -= absb;
+            if (d > 0) {
+                if (isAttack && hasBoot && d < 5) d = 5;
+                d = std::min(d, invLeft);
+                d = std::min(d, mHp);
+                mHp -= d;
+                invLeft -= d;
+                totalHpLoss += d;
+            }
+        }
+        return totalHpLoss;
+    };
+
+    // Count strikes in combat for Perfected Strike (lazy once if needed)
+    int strikeCount = -1;
+    auto getStrikeCount = [&]() -> int {
+        if (strikeCount >= 0) return strikeCount;
+        strikeCount = 0;
+        for (int i = 0; i < bc.cards.cardsInHand; ++i) strikeCount += bc.cards.hand[i].isStrikeCard();
+        for (const auto &c : bc.cards.drawPile) strikeCount += c.isStrikeCard();
+        for (const auto &c : bc.cards.discardPile) strikeCount += c.isStrikeCard();
+        return strikeCount;
+    };
+
+    const int rageAmt = p.hasStatusRuntime(PlayerStatus::RAGE) ? p.getStatusRuntime(PlayerStatus::RAGE) : 0;
+    const int afterImageAmt = p.hasStatusRuntime(PlayerStatus::AFTER_IMAGE) ? p.getStatusRuntime(PlayerStatus::AFTER_IMAGE) : 0;
+    const int fnpAmt = p.hasStatusRuntime(PlayerStatus::FEEL_NO_PAIN) ? p.getStatusRuntime(PlayerStatus::FEEL_NO_PAIN) : 0;
+    const bool fanReady = p.hasRelicRuntime(RelicId::ORNAMENTAL_FAN) && (p.attacksPlayedThisTurn % 3 == 2);
+    const bool echoReady = p.hasStatusRuntime(PlayerStatus::ECHO_FORM) &&
+                           (p.echoFormCardsDoubled < p.getStatusRuntime(PlayerStatus::ECHO_FORM));
+    const bool hasChemX = p.hasRelicRuntime(RelicId::CHEMICAL_X);
+    const bool hasNecro = p.hasRelicRuntime(RelicId::NECRONOMICON) && !p.haveUsedNecronomiconThisTurn;
+    const int doubleTap = p.hasStatusRuntime(PlayerStatus::DOUBLE_TAP) ? p.getStatusRuntime(PlayerStatus::DOUBLE_TAP) : 0;
+    const int burstAmt = p.hasStatusRuntime(PlayerStatus::BURST) ? p.getStatusRuntime(PlayerStatus::BURST) : 0;
+    const int dupAmt = p.hasStatusRuntime(PlayerStatus::DUPLICATION) ? p.getStatusRuntime(PlayerStatus::DUPLICATION) : 0;
+
     for (int h = 0; h < bc.cards.cardsInHand && h < 10; ++h) {
         const auto &card = bc.cards.hand[h];
+        const int cid = static_cast<int>(card.id);
+        const int up = card.upgraded ? 1 : 0;
+        const auto type = card.getType();
+        const auto &facts = cardFacts[up][cid];
+        // CardFacts column indices: 0=hits, 1=aoe, 2=random_target, 3=block, 4=draw, 5=energy, 6=lose_hp, 33=enemy_Weak
+        const bool isAoe = facts[1] != 0;
+        const bool isRandom = facts[2] != 0;
+
+        int plays = 1;
+        if (dupAmt > 0 || echoReady) ++plays;
+        else if (type == CardType::ATTACK && doubleTap > 0) ++plays;
+        else if (type == CardType::SKILL && burstAmt > 0) ++plays;
+        if (type == CardType::ATTACK && hasNecro && !card.isFreeToPlay(bc)) {
+            const int effCost = card.isXCost() ? p.energy : card.costForTurn;
+            if (effCost >= 2) ++plays;
+        }
+
+        int baseDmg = getBaseDamage(card.id, card.upgraded);
+        int hits = facts[0] > 0 ? static_cast<int>(facts[0]) : (baseDmg > 0 ? 1 : 0);
+        int extraStr = 0;
         switch (card.id) {
-            // One immediate hit with a fixed base. Later effects (e.g. Bash's Vulnerable) are excluded.
-            case CardId::STRIKE_RED:
-            case CardId::STRIKE_GREEN:
-            case CardId::STRIKE_BLUE:
-            case CardId::STRIKE_PURPLE:
-            case CardId::BASH:
-            case CardId::NEUTRALIZE:
-            case CardId::ANGER:
-            case CardId::BLUDGEON:
-            case CardId::CARNAGE:
-            case CardId::CLOTHESLINE:
-            case CardId::HEADBUTT:
-            case CardId::IRON_WAVE:
-            case CardId::POMMEL_STRIKE:
-            case CardId::UPPERCUT:
-                for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
-                    const int action = ACT_PLAY + 5 * h + t;
-                    if (!valid[action]) continue;
-                    const auto &monster = bc.monsters.arr[t];
-                    int loss = std::max(0, bc.calculateCardDamage(card, t, getBaseDamage(card.id, card.upgraded)) - monster.block);
-                    if (loss > 0 && hasBoot) loss = std::max(5, loss);
-                    if (monster.hasStatus<MonsterStatus::INVINCIBLE>())
-                        loss = std::min(loss, monster.getStatus<MonsterStatus::INVINCIBLE>());
-                    auto *preview = out + action * ACTION_PREVIEW_W;
-                    preview[0] = 1.0f;
-                    preview[1] = static_cast<float>(std::min(loss, monster.curHp));
-                    preview[2] = loss >= monster.curHp ? 1.0f : 0.0f;
-                    if (card.id == CardId::IRON_WAVE)
-                        preview[3] = static_cast<float>(bc.calculateCardBlock(card.upgraded ? 7 : 5));
-                }
-                break;
-            case CardId::DEFEND_RED:
-            case CardId::DEFEND_GREEN:
-            case CardId::DEFEND_BLUE:
-            case CardId::DEFEND_PURPLE: {
-                const int action = ACT_PLAY + 5 * h;
-                if (!valid[action]) break;
-                auto *preview = out + action * ACTION_PREVIEW_W;
-                preview[0] = 1.0f;
-                preview[3] = static_cast<float>(bc.calculateCardBlock(card.upgraded ? 8 : 5));
+            case CardId::BODY_SLAM: baseDmg = p.block; hits = 1; break;
+            case CardId::HEAVY_BLADE: extraStr = (up ? 4 : 2) * p.strength; break;
+            case CardId::PERFECTED_STRIKE: baseDmg = 6 + (up ? 3 : 2) * getStrikeCount(); hits = 1; break;
+            case CardId::RAMPAGE: baseDmg = 8 + card.specialData; hits = 1; break;
+            case CardId::SEARING_BLOW: {
+                const int n = card.getUpgradeCount();
+                baseDmg = 12 + n * (n + 7) / 2;
+                hits = 1;
                 break;
             }
+            case CardId::WHIRLWIND:
+            case CardId::SKEWER:
+                hits = std::max(0, p.energy + (hasChemX ? 2 : 0));
+                break;
+            case CardId::FIEND_FIRE:
+                hits = std::max(0, bc.cards.cardsInHand - 1);
+                break;
+            case CardId::PUMMEL: hits = up ? 5 : 4; break;
+            case CardId::SWORD_BOOMERANG: hits = up ? 4 : 3; break;
+            case CardId::TWIN_STRIKE: hits = 2; break;
+            case CardId::BOWLING_BASH: hits = std::max(1, aliveCount); break;
+            case CardId::FINISHER: hits = std::max(0, static_cast<int>(p.attacksPlayedThisTurn)); break;
+            case CardId::BARRAGE: hits = p.filledOrbCount(); break;
+            case CardId::BLIZZARD: baseDmg = p.frostChanneledThisCombat * (up ? 3 : 2); hits = 1; break;
+            case CardId::MIND_BLAST: baseDmg = static_cast<int>(bc.cards.drawPile.size()); hits = 1; break;
+            case CardId::CLAW:
+            case CardId::GLASS_KNIFE:
+            case CardId::RITUAL_DAGGER:
+                baseDmg = std::max(0, baseDmg + card.specialData);
+                hits = 1;
+                break;
             default: break;
+        }
+
+        int baseBlock = facts[3] > 0 ? static_cast<int>(facts[3]) : 0;
+        int cardBlock = baseBlock > 0 ? bc.calculateCardBlock(baseBlock) * plays : 0;
+        switch (card.id) {
+            case CardId::ENTRENCH:
+                cardBlock = p.block * ((1 << plays) - 1);
+                break;
+            case CardId::REINFORCED_BODY:
+                cardBlock = bc.calculateCardBlock(up ? 9 : 7) * std::max(0, p.energy + (hasChemX ? 2 : 0)) * plays;
+                break;
+            case CardId::SECOND_WIND: {
+                int nonAtk = 0;
+                for (int k = 0; k < bc.cards.cardsInHand; ++k) {
+                    if (k != h && bc.cards.hand[k].getType() != CardType::ATTACK) ++nonAtk;
+                }
+                cardBlock = bc.calculateCardBlock(up ? 7 : 5) * nonAtk + fnpAmt * nonAtk;
+                break;
+            }
+            case CardId::AUTO_SHIELDS:
+                cardBlock = p.block == 0 ? bc.calculateCardBlock(up ? 15 : 11) : 0;
+                break;
+            case CardId::HALT:
+                cardBlock = bc.calculateCardBlock(up ? 4 : 3) * plays;
+                if (p.stance == Stance::WRATH) cardBlock += bc.calculateCardBlock(up ? 14 : 9) * plays;
+                break;
+            case CardId::SPIRIT_SHIELD:
+                cardBlock = bc.calculateCardBlock((up ? 4 : 3) * std::max(0, bc.cards.cardsInHand - 1)) * plays;
+                break;
+            default: break;
+        }
+        int riderBlock = afterImageAmt;
+        if (type == CardType::ATTACK) {
+            riderBlock += rageAmt * plays;
+            if (fanReady) riderBlock += 4;
+        }
+        if (fnpAmt > 0) {
+            if (card.doesExhaust()) riderBlock += fnpAmt;
+            if (card.id == CardId::FIEND_FIRE) riderBlock += fnpAmt * std::max(0, bc.cards.cardsInHand - 1);
+        }
+        const int totalBlock = noBlock ? 0 : (cardBlock + riderBlock);
+
+        const int selfLoss = std::max(0, static_cast<int>(facts[6])) * plays;
+        const int baseEnergyGain = std::max(0, static_cast<int>(facts[5])) * plays;
+        const int baseDraw = std::max(0, static_cast<int>(facts[4])) * plays;
+        const bool appliesWeak = facts[33] > 0;
+        const int burnRemoved = (card.id == CardId::FIEND_FIRE) ? baseHandBurn : 0;
+
+        if (card.requiresTarget()) {
+            for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                const int action = ACT_PLAY + 5 * h + t;
+                if (!valid[action]) continue;
+                const auto &m = bc.monsters.arr[t];
+                int tHits = hits;
+                if (card.id == CardId::BANE && m.hasStatusInternal(MonsterStatus::POISON)) tHits = 2;
+                int singleHit = 0, hpLoss = 0, kills = 0;
+                std::uint8_t killedMask = 0;
+                if (baseDmg > 0 && tHits > 0) {
+                    singleHit = bc.calculateCardDamage(card, t, baseDmg + extraStr);
+                    hpLoss = applyHitsToMonster(m, singleHit, tHits * plays, type == CardType::ATTACK);
+                    if (hpLoss >= m.curHp && m.curHp > 0) { kills = 1; killedMask |= static_cast<std::uint8_t>(1U << t); }
+                }
+                int energyGain = baseEnergyGain;
+                int drawGain = baseDraw;
+                if (card.id == CardId::DROPKICK && m.hasStatusInternal(MonsterStatus::VULNERABLE)) {
+                    energyGain += plays; drawGain += plays;
+                } else if (card.id == CardId::HEEL_HOOK && m.hasStatusInternal(MonsterStatus::WEAK)) {
+                    energyGain += plays; drawGain += plays;
+                }
+                const std::uint8_t weakMask = appliesWeak ? static_cast<std::uint8_t>(1U << t) : 0;
+                const int eotLoss = predictEndTurn(totalBlock, killedMask, weakMask, selfLoss, true, -1, burnRemoved);
+                auto *pv = out + action * ACTION_PREVIEW_W;
+                pv[0] = 1.0f;
+                pv[1] = static_cast<float>(singleHit);
+                pv[2] = static_cast<float>(tHits * plays);
+                pv[3] = static_cast<float>(hpLoss);
+                pv[4] = static_cast<float>(kills);
+                pv[5] = static_cast<float>(totalBlock);
+                pv[6] = static_cast<float>(selfLoss);
+                pv[7] = static_cast<float>(energyGain);
+                pv[8] = static_cast<float>(drawGain);
+                if (eotLoss >= 0) {
+                    pv[9] = static_cast<float>(eotLoss);
+                    pv[10] = static_cast<float>(std::max(0, p.curHp - eotLoss));
+                }
+            }
+        } else {
+            const int action = ACT_PLAY + 5 * h;
+            if (!valid[action]) continue;
+            int maxSingleHit = 0, totalHpLoss = 0, kills = 0;
+            std::uint8_t killedMask = 0;
+            std::uint8_t weakMask = 0;
+            if (appliesWeak && isAoe) {
+                for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                    if (!bc.monsters.arr[t].isDeadOrEscaped()) weakMask |= static_cast<std::uint8_t>(1U << t);
+                }
+            }
+            if (baseDmg > 0 && hits > 0) {
+                if (isAoe || (isRandom && aliveCount == 1)) {
+                    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                        const auto &m = bc.monsters.arr[t];
+                        if (!m.isTargetable()) continue;
+                        const int sh = bc.calculateCardDamage(card, t, baseDmg + extraStr);
+                        maxSingleHit = std::max(maxSingleHit, sh);
+                        const int hl = applyHitsToMonster(m, sh, hits * plays, type == CardType::ATTACK);
+                        totalHpLoss += hl;
+                        if (hl >= m.curHp && m.curHp > 0) { ++kills; killedMask |= static_cast<std::uint8_t>(1U << t); }
+                    }
+                } else if (isRandom && aliveCount > 1) {
+                    // Expected damage across targetable enemies; conservative kills = 0
+                    float expSum = 0.0f;
+                    int nTgt = 0;
+                    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                        const auto &m = bc.monsters.arr[t];
+                        if (!m.isTargetable()) continue;
+                        const int sh = bc.calculateCardDamage(card, t, baseDmg + extraStr);
+                        maxSingleHit = std::max(maxSingleHit, sh);
+                        expSum += static_cast<float>(sh);
+                        ++nTgt;
+                    }
+                    if (nTgt > 0) totalHpLoss = static_cast<int>((expSum / nTgt) * hits * plays);
+                }
+            }
+            const int eotLoss = predictEndTurn(totalBlock, killedMask, weakMask, selfLoss, true, -1, burnRemoved);
+            auto *pv = out + action * ACTION_PREVIEW_W;
+            pv[0] = 1.0f;
+            pv[1] = static_cast<float>(maxSingleHit);
+            pv[2] = static_cast<float>(hits * plays);
+            pv[3] = static_cast<float>(totalHpLoss);
+            pv[4] = static_cast<float>(kills);
+            pv[5] = static_cast<float>(totalBlock);
+            pv[6] = static_cast<float>(selfLoss);
+            pv[7] = static_cast<float>(baseEnergyGain);
+            pv[8] = static_cast<float>(baseDraw);
+            if (eotLoss >= 0) {
+                pv[9] = static_cast<float>(eotLoss);
+                pv[10] = static_cast<float>(std::max(0, p.curHp - eotLoss));
+            }
+        }
+    }
+
+    // Combat potion previews (Fire, Explosive, Block, Energy, Swift, Weak)
+    const int bark = p.hasRelicRuntime(RelicId::SACRED_BARK) ? 2 : 1;
+    for (int s = 0; s < bc.potionCapacity && s < 5; ++s) {
+        const auto pot = bc.potions[s];
+        if (pot == Potion::EMPTY_POTION_SLOT || pot == Potion::INVALID) continue;
+        if (pot == Potion::FIRE_POTION || pot == Potion::WEAK_POTION) {
+            for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                const int action = ACT_POTION + 5 * s + t;
+                if (!valid[action]) continue;
+                const auto &m = bc.monsters.arr[t];
+                int dmg = (pot == Potion::FIRE_POTION) ? (20 * bark) : 0;
+                int hpLoss = dmg > 0 ? applyHitsToMonster(m, dmg, 1, false) : 0;
+                int kills = (hpLoss >= m.curHp && m.curHp > 0) ? 1 : 0;
+                std::uint8_t kMask = kills ? static_cast<std::uint8_t>(1U << t) : 0;
+                std::uint8_t wMask = (pot == Potion::WEAK_POTION) ? static_cast<std::uint8_t>(1U << t) : 0;
+                const int eotLoss = predictEndTurn(0, kMask, wMask, 0, false, 0, 0);
+                auto *pv = out + action * ACTION_PREVIEW_W;
+                pv[0] = 1.0f;
+                pv[1] = static_cast<float>(dmg);
+                pv[2] = dmg > 0 ? 1.0f : 0.0f;
+                pv[3] = static_cast<float>(hpLoss);
+                pv[4] = static_cast<float>(kills);
+                if (eotLoss >= 0) {
+                    pv[9] = static_cast<float>(eotLoss);
+                    pv[10] = static_cast<float>(std::max(0, p.curHp - eotLoss));
+                }
+            }
+        } else {
+            const int action = ACT_POTION + 5 * s;
+            if (!valid[action]) continue;
+            int dmg = 0, hpLoss = 0, kills = 0, pBlock = 0, pEnergy = 0, pDraw = 0;
+            std::uint8_t kMask = 0;
+            if (pot == Potion::EXPLOSIVE_POTION) {
+                dmg = 10 * bark;
+                for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
+                    const auto &m = bc.monsters.arr[t];
+                    if (!m.isTargetable()) continue;
+                    const int hl = applyHitsToMonster(m, dmg, 1, false);
+                    hpLoss += hl;
+                    if (hl >= m.curHp && m.curHp > 0) { ++kills; kMask |= static_cast<std::uint8_t>(1U << t); }
+                }
+            } else if (pot == Potion::BLOCK_POTION) {
+                pBlock = noBlock ? 0 : 12 * bark;
+            } else if (pot == Potion::ENERGY_POTION) {
+                pEnergy = 2 * bark;
+            } else if (pot == Potion::SWIFT_POTION) {
+                pDraw = 3 * bark;
+            } else {
+                continue;
+            }
+            const int eotLoss = predictEndTurn(pBlock, kMask, 0, 0, false, 0, 0);
+            auto *pv = out + action * ACTION_PREVIEW_W;
+            pv[0] = 1.0f;
+            pv[1] = static_cast<float>(dmg);
+            pv[2] = dmg > 0 ? 1.0f : 0.0f;
+            pv[3] = static_cast<float>(hpLoss);
+            pv[4] = static_cast<float>(kills);
+            pv[5] = static_cast<float>(pBlock);
+            pv[7] = static_cast<float>(pEnergy);
+            pv[8] = static_cast<float>(pDraw);
+            if (eotLoss >= 0) {
+                pv[9] = static_cast<float>(eotLoss);
+                pv[10] = static_cast<float>(std::max(0, p.curHp - eotLoss));
+            }
         }
     }
 
     if (!valid[ACT_END_TURN]) return;
-    int incoming = 0;
-    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
-        const auto &monster = bc.monsters.arr[t];
-        if (monster.isDeadOrEscaped()) continue;
-        const auto intent = getVisibleIntent(monster, bc);
-        if (intent == Intent::NONE || intent == Intent::UNKNOWN || intent == Intent::DEBUG) return;
-        if (intent <= Intent::ATTACK_DEFEND) {
-            const auto hit = monster.getMoveBaseDamage(bc);
-            incoming += monster.calculateDamageToPlayer(bc, hit.damage) * hit.attackCount;
-        }
-    }
-    // The visible attack numbers against current block, before any end-of-turn effects resolve.
+    const int baseEot = predictEndTurn(0, 0, 0, 0, false, 0, 0);
+    if (baseEot < 0) return;
     auto *preview = out + ACT_END_TURN * ACTION_PREVIEW_W;
     preview[0] = 1.0f;
-    preview[4] = static_cast<float>(std::max(0, incoming - bc.player.block));
+    preview[9] = static_cast<float>(baseEot);
+    preview[10] = static_cast<float>(std::max(0, p.curHp - baseEot));
 }

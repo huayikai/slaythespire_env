@@ -61,7 +61,8 @@ class StsVecEnv:
                  start_max: int = 0, thin_share: float = 0.0, practice_slots: int = 0,
                  practice_pool_capacity: int = 128, practice_boss_fraction: Optional[float] = None,
                  practice_act_weights=(1.0, 1.0, 1.0, 1.0), practice_boss_damage_coef: float = 0.0,
-                 practice_hp_loss_coef: Optional[float] = None):
+                 practice_hp_loss_coef: Optional[float] = None, practice_boss_win_bonus: float = 0.0,
+                 practice_net_hp_coef: float = 0.0, loop_cut: bool = False, stall_turns: int = 0):
         if not 0 <= ascension <= 20:
             raise ValueError("ascension 0 to 20")
         if not record and (stats is not None or archive is not None):
@@ -75,15 +76,24 @@ class StsVecEnv:
         chars = [characters] * n if isinstance(characters, (str, int, np.integer)) else list(characters)
         if len(chars) != n:
             raise ValueError("characters: one name, or one per env")
-        self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars), start_share, start_max, thin_share)
+        self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars),
+                                    start_share, start_max, thin_share, loop_cut, stall_turns)
         self.practice_slots = practice_slots
         self.practice_boss_damage_coef = practice_boss_damage_coef
         self.practice_hp_loss_coef = practice_hp_loss_coef
+        self.practice_boss_win_bonus = practice_boss_win_bonus
+        self.practice_net_hp_coef = practice_net_hp_coef
         self._practice_monsters = None
+        self._practice_start_hp = np.zeros(n, dtype=np.float32)
+        self._practice_start_max = np.ones(n, dtype=np.float32)
         if not 0 <= practice_boss_damage_coef <= 1:
             raise ValueError("practice_boss_damage_coef must be in [0, 1]")
         if practice_hp_loss_coef is not None and (not np.isfinite(practice_hp_loss_coef) or practice_hp_loss_coef < 0):
             raise ValueError("practice_hp_loss_coef must be finite and nonnegative")
+        if not np.isfinite(practice_boss_win_bonus) or practice_boss_win_bonus < 0:
+            raise ValueError("practice_boss_win_bonus must be finite and nonnegative")
+        if not np.isfinite(practice_net_hp_coef) or practice_net_hp_coef < 0:
+            raise ValueError("practice_net_hp_coef must be finite and nonnegative")
         if practice_slots:
             if not hasattr(self.native, "configure_practice"):
                 raise RuntimeError("Combat practice requires rebuilding the updated slaythespire_env")
@@ -108,6 +118,8 @@ class StsVecEnv:
         self.native.reset([run_seed(seed, i) for i in range(self.n)])
         self._ret[:] = 0
         self._len[:] = 0
+        self._practice_start_hp[:] = self.native.obs[:, G_HP]
+        self._practice_start_max[:] = np.maximum(self.native.obs[:, G_MAX_HP], 1)
         if self._practice_monsters is not None:
             self._practice_monsters.fill(0)
         return self._out(self.native.obs), {"mask": self._out(self.native.mask)}
@@ -135,11 +147,29 @@ class StsVecEnv:
             hp_loss = combat_hp_lost(b, a[:, G_HP])
             coef = self.practice_hp_loss_coef
             if coef is None:
-                coef = self.reward_config.combat_hp_loss
-                damage = coef * hp_loss if coef else hp_loss / np.maximum(b[:, G_MAX_HP], 1)
+                if self.practice_net_hp_coef > 0:
+                    damage = np.zeros_like(hp_loss)
+                else:
+                    coef = self.reward_config.combat_hp_loss
+                    damage = coef * hp_loss if coef else hp_loss / np.maximum(b[:, G_MAX_HP], 1)
             else:
                 damage = coef * hp_loss
             reward[practice] = won[practice].astype(np.float32) - (term & ~won)[practice] - damage
+            finished_p = practice & term
+            if self.practice_net_hp_coef > 0 and finished_p.any():
+                hp_end = np.where(won[finished_p], np.maximum(after[finished_p, G_HP], 0), 0.0)
+                reward[finished_p] += (self.practice_net_hp_coef
+                                       * (hp_end - self._practice_start_hp[finished_p])
+                                       / self._practice_start_max[finished_p])
+            if self.practice_boss_win_bonus > 0:
+                won_boss = finished_p & won & (before[:, G_ROOM] == ROOM_BOSS)
+                if won_boss.any():
+                    reward[won_boss] += self.practice_boss_win_bonus
+        if self.practice_slots and ended.any():
+            starts = ended & self.practice_mask()
+            if starts.any():
+                self._practice_start_hp[starts] = v.obs[starts, G_HP]
+                self._practice_start_max[starts] = np.maximum(v.obs[starts, G_MAX_HP], 1)
         if self._practice_monsters is not None:
             offset, rows, width = native.OBS_LAYOUT["monsters"]
             cols = slice(offset, offset + rows * width)
