@@ -1415,19 +1415,18 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
     const bool hasTorii = p.hasRelicRuntime(RelicId::TORII);
     const bool hasRod = p.hasRelicRuntime(RelicId::TUNGSTEN_ROD);
     const bool hasOrichalcum = p.hasRelicRuntime(RelicId::ORICHALCUM);
+    const bool hasCables = p.hasRelicRuntime(RelicId::GOLD_PLATED_CABLES);
+    const bool hasElectro = p.hasStatusRuntime(PlayerStatus::ELECTRO);
     const bool noBlock = p.hasStatusRuntime(PlayerStatus::NO_BLOCK);
     const bool intangible = p.hasStatusRuntime(PlayerStatus::INTANGIBLE);
     const int baseBuffers = p.hasStatusRuntime(PlayerStatus::BUFFER) ? p.getStatusRuntime(PlayerStatus::BUFFER) : 0;
 
-    int passiveEotBlock = 0;
+    int nonOrbEotBlock = 0;
     if (!noBlock) {
-        if (p.hasStatusRuntime(PlayerStatus::METALLICIZE)) passiveEotBlock += p.getStatusRuntime(PlayerStatus::METALLICIZE);
-        if (p.hasStatusRuntime(PlayerStatus::PLATED_ARMOR)) passiveEotBlock += p.getStatusRuntime(PlayerStatus::PLATED_ARMOR);
+        if (p.hasStatusRuntime(PlayerStatus::METALLICIZE)) nonOrbEotBlock += p.getStatusRuntime(PlayerStatus::METALLICIZE);
+        if (p.hasStatusRuntime(PlayerStatus::PLATED_ARMOR)) nonOrbEotBlock += p.getStatusRuntime(PlayerStatus::PLATED_ARMOR);
         if (p.stance == Stance::CALM && p.hasStatusRuntime(PlayerStatus::LIKE_WATER))
-            passiveEotBlock += p.getStatusRuntime(PlayerStatus::LIKE_WATER);
-        for (int o = 0; o < p.orbSlots && o < Player::MAX_ORBS; ++o) {
-            if (p.orbs[o] == Orb::FROST) passiveEotBlock += p.orbPassive(o);
-        }
+            nonOrbEotBlock += p.getStatusRuntime(PlayerStatus::LIKE_WATER);
     }
 
     int beatOfDeath = 0;
@@ -1453,6 +1452,271 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
         }
     }
 
+    // Lightweight stack-only orb simulator for Defect cards/potions/END_TURN (100% public state, zero RNG peeks).
+    struct OrbSim {
+        std::array<Orb, Player::MAX_ORBS> orbs{};
+        std::array<int, Player::MAX_ORBS> dark{};
+        int slots = 0;
+        int focus = 0;
+        int artifact = 0;
+        bool electro = false;
+        bool cables = false;
+        bool noBlock = false;
+        int extraBlock = 0;
+        int extraEnergy = 0;
+        int extraDmgTotal = 0;
+        int extraHits = 0;
+        int maxOrbHit = 0;
+        int extraKills = 0;
+        std::uint8_t killedMask = 0;
+        std::uint8_t lockOnAddedMask = 0;
+        std::array<int, 5> monHp{};
+        std::array<int, 5> monBlock{};
+        std::array<int, 5> monInv{};
+        std::array<bool, 5> monAlive{};
+        std::array<bool, 5> monLockOn{};
+        std::array<bool, 5> monIntangible{};
+        int alive = 0;
+        int monCount = 0;
+
+        int passive(int i) const {
+            switch (orbs[i]) {
+                case Orb::LIGHTNING: return std::max(0, 3 + focus);
+                case Orb::FROST: return std::max(0, 2 + focus);
+                case Orb::DARK: return std::max(0, 6 + focus);
+                case Orb::FUSION: return 1;
+                default: return 0;
+            }
+        }
+        int evokeAmt(int i) const {
+            switch (orbs[i]) {
+                case Orb::LIGHTNING: return std::max(0, 8 + focus);
+                case Orb::FROST: return std::max(0, 5 + focus);
+                case Orb::DARK: return dark[i];
+                case Orb::FUSION: return 2;
+                default: return 0;
+            }
+        }
+        int filledCount() const {
+            int n = 0;
+            for (int i = 0; i < slots; ++i) n += (orbs[i] != Orb::EMPTY);
+            return n;
+        }
+        int distinctTypes() const {
+            bool seen[8]{};
+            int n = 0;
+            for (int i = 0; i < slots; ++i) {
+                const int o = static_cast<int>(orbs[i]);
+                if (o != 0 && !seen[o]) { seen[o] = true; ++n; }
+            }
+            return n;
+        }
+        int lockOnDmg(int t, int amt) const {
+            const bool lo = monLockOn[t] || ((lockOnAddedMask & (1U << t)) != 0);
+            return lo ? static_cast<int>(static_cast<float>(amt) * 1.5f) : amt;
+        }
+        int dealOrbDmg(int t, int baseAmt, bool recordImmediate) {
+            if (t < 0 || t >= monCount || !monAlive[t] || baseAmt <= 0 || monInv[t] <= 0) return 0;
+            int d = lockOnDmg(t, baseAmt);
+            if (monIntangible[t]) d = std::min(1, d);
+            const int absb = std::min(monBlock[t], d);
+            monBlock[t] -= absb;
+            d -= absb;
+            int lost = 0;
+            if (d > 0) {
+                d = std::min(d, monInv[t]);
+                d = std::min(d, monHp[t]);
+                monHp[t] -= d;
+                monInv[t] -= d;
+                lost = d;
+                if (recordImmediate) extraDmgTotal += lost;
+                if (monHp[t] <= 0) {
+                    monAlive[t] = false;
+                    --alive;
+                    killedMask |= static_cast<std::uint8_t>(1U << t);
+                    if (recordImmediate) ++extraKills;
+                }
+            }
+            return lost;
+        }
+        void applyDirectHits(int t, int perHit, int nHits, bool isAttack, bool hasBoot,
+                             int &outHpLoss, int &outKills) {
+            if (t < 0 || t >= monCount || !monAlive[t] || perHit <= 0 || nHits <= 0) return;
+            for (int k = 0; k < nHits && monAlive[t] && monInv[t] > 0; ++k) {
+                int d = monIntangible[t] ? std::min(1, perHit) : perHit;
+                const int absb = std::min(monBlock[t], d);
+                monBlock[t] -= absb;
+                d -= absb;
+                if (d > 0) {
+                    if (isAttack && hasBoot && d < 5) d = 5;
+                    d = std::min(d, monInv[t]);
+                    d = std::min(d, monHp[t]);
+                    monHp[t] -= d;
+                    monInv[t] -= d;
+                    outHpLoss += d;
+                    if (monHp[t] <= 0) {
+                        monAlive[t] = false;
+                        --alive;
+                        killedMask |= static_cast<std::uint8_t>(1U << t);
+                        ++outKills;
+                    }
+                }
+            }
+        }
+        void evokeSlot0(bool remove, const MonsterGroup &mg) {
+            if (slots <= 0 || orbs[0] == Orb::EMPTY) return;
+            const Orb kind = orbs[0];
+            const int amt = evokeAmt(0);
+            if (kind == Orb::FROST) {
+                if (!noBlock) extraBlock += amt;
+            } else if (kind == Orb::FUSION) {
+                extraEnergy += amt;
+            } else if (kind == Orb::DARK) {
+                int target = -1;
+                for (int i = 0; i < mg.gameCount; ++i) {
+                    const int s = mg.gameSlot[i];
+                    if (s < 0 || s >= monCount || !monAlive[s]) continue;
+                    if (target == -1 || monHp[s] < monHp[target]) target = s;
+                }
+                if (target >= 0 && amt > 0) {
+                    ++extraHits;
+                    maxOrbHit = std::max(maxOrbHit, lockOnDmg(target, amt));
+                    dealOrbDmg(target, amt, true);
+                }
+            } else if (kind == Orb::LIGHTNING) {
+                if (amt > 0 && alive > 0) {
+                    ++extraHits;
+                    if (electro) {
+                        for (int i = 0; i < mg.gameCount; ++i) {
+                            const int s = mg.gameSlot[i];
+                            if (s < 0 || s >= monCount || !monAlive[s]) continue;
+                            maxOrbHit = std::max(maxOrbHit, lockOnDmg(s, amt));
+                            dealOrbDmg(s, amt, true);
+                        }
+                    } else if (alive == 1) {
+                        for (int s = 0; s < monCount; ++s) {
+                            if (monAlive[s]) {
+                                maxOrbHit = std::max(maxOrbHit, lockOnDmg(s, amt));
+                                dealOrbDmg(s, amt, true);
+                                break;
+                            }
+                        }
+                    } else {
+                        // Random target among alive enemies: expected unblocked damage, conservative kills = 0.
+                        float expLoss = 0.0f;
+                        int nAlive = 0;
+                        for (int s = 0; s < monCount; ++s) {
+                            if (!monAlive[s]) continue;
+                            const int ld = lockOnDmg(s, amt);
+                            maxOrbHit = std::max(maxOrbHit, ld);
+                            int d = monIntangible[s] ? std::min(1, ld) : ld;
+                            d = std::max(0, d - monBlock[s]);
+                            d = std::min(d, std::min(monInv[s], monHp[s]));
+                            expLoss += static_cast<float>(d);
+                            ++nAlive;
+                        }
+                        if (nAlive > 0) extraDmgTotal += static_cast<int>(expLoss / nAlive);
+                    }
+                }
+            }
+            if (remove) {
+                for (int i = 1; i < slots; ++i) {
+                    orbs[i - 1] = orbs[i];
+                    dark[i - 1] = dark[i];
+                }
+                orbs[slots - 1] = Orb::EMPTY;
+                dark[slots - 1] = 0;
+            }
+        }
+        void channel(Orb orb, const MonsterGroup &mg, int darkVal = 6) {
+            if (slots <= 0) return;
+            for (int i = 0; i < slots; ++i) {
+                if (orbs[i] == Orb::EMPTY) {
+                    orbs[i] = orb;
+                    dark[i] = (orb == Orb::DARK ? darkVal : 0);
+                    return;
+                }
+            }
+            evokeSlot0(true, mg);
+            orbs[slots - 1] = orb;
+            dark[slots - 1] = (orb == Orb::DARK ? darkVal : 0);
+        }
+        void increaseSlots(int n) {
+            const int target = std::min<int>(Player::MAX_ORBS, slots + n);
+            for (int i = slots; i < target; ++i) { orbs[i] = Orb::EMPTY; dark[i] = 0; }
+            slots = target;
+        }
+        void decreaseSlots(int n) {
+            for (int k = 0; k < n && slots > 0; ++k) {
+                --slots;
+                orbs[slots] = Orb::EMPTY;
+                dark[slots] = 0;
+            }
+        }
+        void addFocus(int delta, bool isDebuff) {
+            if (isDebuff && delta < 0) {
+                if (artifact > 0) { --artifact; return; }
+            }
+            focus += delta;
+        }
+        void darkImpulse() {
+            for (int i = 0; i < slots; ++i) {
+                if (orbs[i] == Orb::DARK) dark[i] += passive(i);
+            }
+            if (cables && slots > 0 && orbs[0] == Orb::DARK) dark[0] += passive(0);
+        }
+        int endOfTurnOrbs(const MonsterGroup &mg) {
+            int frostBlock = 0;
+            auto triggerSlot = [&](int i) {
+                if (orbs[i] == Orb::FROST) {
+                    if (!noBlock) frostBlock += passive(i);
+                } else if (orbs[i] == Orb::LIGHTNING) {
+                    const int amt = passive(i);
+                    if (amt <= 0 || alive <= 0) return;
+                    if (electro) {
+                        for (int j = 0; j < mg.gameCount; ++j) {
+                            const int s = mg.gameSlot[j];
+                            if (s >= 0 && s < monCount && monAlive[s]) dealOrbDmg(s, amt, false);
+                        }
+                    } else if (alive == 1) {
+                        for (int s = 0; s < monCount; ++s) {
+                            if (monAlive[s]) { dealOrbDmg(s, amt, false); break; }
+                        }
+                    }
+                }
+            };
+            for (int i = 0; i < slots; ++i) triggerSlot(i);
+            if (cables && slots > 0 && orbs[0] != Orb::EMPTY) triggerSlot(0);
+            return frostBlock;
+        }
+    };
+
+    OrbSim baseOrbSim{};
+    baseOrbSim.slots = std::clamp<int>(p.orbSlots, 0, Player::MAX_ORBS);
+    for (int i = 0; i < baseOrbSim.slots; ++i) {
+        baseOrbSim.orbs[i] = p.orbs[i];
+        baseOrbSim.dark[i] = p.orbDarkEvoke[i];
+    }
+    baseOrbSim.focus = p.focus;
+    baseOrbSim.artifact = p.artifact;
+    baseOrbSim.electro = hasElectro;
+    baseOrbSim.cables = hasCables;
+    baseOrbSim.noBlock = noBlock;
+    baseOrbSim.monCount = std::min<int>(bc.monsters.monsterCount, 5);
+    for (int t = 0; t < baseOrbSim.monCount; ++t) {
+        const auto &m = bc.monsters.arr[t];
+        const bool al = !m.isDeadOrEscaped();
+        baseOrbSim.monAlive[t] = al;
+        if (!al) continue;
+        ++baseOrbSim.alive;
+        baseOrbSim.monHp[t] = std::max(0, m.curHp);
+        baseOrbSim.monBlock[t] = m.block;
+        baseOrbSim.monInv[t] = m.hasStatusInternal(MonsterStatus::INVINCIBLE)
+                                   ? m.getStatusInternal(MonsterStatus::INVINCIBLE) : 999999;
+        baseOrbSim.monLockOn[t] = m.hasStatusInternal(MonsterStatus::LOCK_ON);
+        baseOrbSim.monIntangible[t] = m.hasStatusInternal(MonsterStatus::INTANGIBLE);
+    }
+
     int baseHandBurn = 0, regretCount = 0, painCount = 0;
     for (int h = 0; h < bc.cards.cardsInHand && h < 10; ++h) {
         const auto &c = bc.cards.hand[h];
@@ -1462,11 +1726,12 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
     }
     const int combustLoss = p.hasStatusRuntime(PlayerStatus::COMBUST) ? p.combustHpLoss : 0;
 
-    auto predictEndTurn = [&](int immBlock, std::uint8_t killedMask, std::uint8_t weakAddedMask,
-                              int selfHpLoss, bool cardPlayed, int handDelta, int burnRemoved) -> int {
+    auto predictEndTurn = [&](int immBlock, int orbEotBlock, int extraBuffers, std::uint8_t killedMask,
+                              std::uint8_t weakAddedMask, int selfHpLoss, bool cardPlayed,
+                              int handDelta, int burnRemoved) -> int {
         if (unknownIntent) return -1;
         int curBlock = p.block + (noBlock ? 0 : std::max(0, immBlock));
-        int buffers = baseBuffers;
+        int buffers = baseBuffers + extraBuffers;
         int totalLoss = 0;
         if (selfHpLoss > 0) {
             int sl = selfHpLoss;
@@ -1495,7 +1760,7 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
         }
         if (!noBlock) {
             if (hasOrichalcum && curBlock == 0) curBlock += 6;
-            curBlock += passiveEotBlock;
+            curBlock += nonOrbEotBlock + orbEotBlock;
         }
         // End-of-turn Burn / Regret / Combust
         const int eotBurn = std::max(0, baseHandBurn - burnRemoved);
@@ -1545,30 +1810,6 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
         return totalLoss;
     };
 
-    auto applyHitsToMonster = [&](const Monster &m, int perHitDmg, int nHits, bool isAttack) -> int {
-        if (m.isDeadOrEscaped() || perHitDmg <= 0 || nHits <= 0) return 0;
-        int mBlock = m.block;
-        int mHp = std::max(0, m.curHp);
-        int invLeft = m.hasStatusInternal(MonsterStatus::INVINCIBLE) ? m.getStatusInternal(MonsterStatus::INVINCIBLE) : 999999;
-        const bool mIntangible = m.hasStatusInternal(MonsterStatus::INTANGIBLE);
-        int totalHpLoss = 0;
-        for (int k = 0; k < nHits && mHp > 0 && invLeft > 0; ++k) {
-            int d = mIntangible ? std::min(1, perHitDmg) : perHitDmg;
-            const int absb = std::min(mBlock, d);
-            mBlock -= absb;
-            d -= absb;
-            if (d > 0) {
-                if (isAttack && hasBoot && d < 5) d = 5;
-                d = std::min(d, invLeft);
-                d = std::min(d, mHp);
-                mHp -= d;
-                invLeft -= d;
-                totalHpLoss += d;
-            }
-        }
-        return totalHpLoss;
-    };
-
     // Count strikes in combat for Perfected Strike (lazy once if needed)
     int strikeCount = -1;
     auto getStrikeCount = [&]() -> int {
@@ -1583,6 +1824,8 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
     const int rageAmt = p.hasStatusRuntime(PlayerStatus::RAGE) ? p.getStatusRuntime(PlayerStatus::RAGE) : 0;
     const int afterImageAmt = p.hasStatusRuntime(PlayerStatus::AFTER_IMAGE) ? p.getStatusRuntime(PlayerStatus::AFTER_IMAGE) : 0;
     const int fnpAmt = p.hasStatusRuntime(PlayerStatus::FEEL_NO_PAIN) ? p.getStatusRuntime(PlayerStatus::FEEL_NO_PAIN) : 0;
+    const int stormAmt = p.stormAmount;
+    const int heatsinkAmt = p.heatsinkAmount;
     const bool fanReady = p.hasRelicRuntime(RelicId::ORNAMENTAL_FAN) && (p.attacksPlayedThisTurn % 3 == 2);
     const bool echoReady = p.hasStatusRuntime(PlayerStatus::ECHO_FORM) &&
                            (p.echoFormCardsDoubled < p.getStatusRuntime(PlayerStatus::ECHO_FORM));
@@ -1591,6 +1834,113 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
     const int doubleTap = p.hasStatusRuntime(PlayerStatus::DOUBLE_TAP) ? p.getStatusRuntime(PlayerStatus::DOUBLE_TAP) : 0;
     const int burstAmt = p.hasStatusRuntime(PlayerStatus::BURST) ? p.getStatusRuntime(PlayerStatus::BURST) : 0;
     const int dupAmt = p.hasStatusRuntime(PlayerStatus::DUPLICATION) ? p.getStatusRuntime(PlayerStatus::DUPLICATION) : 0;
+
+    auto applyCardOrbEffect = [&](OrbSim &sim, CardId cardId, bool up, int &extraEnergy, int &extraDraw) {
+        switch (cardId) {
+            case CardId::ZAP:
+            case CardId::BALL_LIGHTNING:
+                sim.channel(Orb::LIGHTNING, bc.monsters);
+                break;
+            case CardId::COLD_SNAP:
+            case CardId::COOLHEADED:
+                sim.channel(Orb::FROST, bc.monsters);
+                break;
+            case CardId::GLACIER:
+                sim.channel(Orb::FROST, bc.monsters);
+                sim.channel(Orb::FROST, bc.monsters);
+                break;
+            case CardId::CHILL: {
+                const int n = sim.alive;
+                for (int k = 0; k < n; ++k) sim.channel(Orb::FROST, bc.monsters);
+                break;
+            }
+            case CardId::DOOM_AND_GLOOM:
+                sim.channel(Orb::DARK, bc.monsters);
+                break;
+            case CardId::DARKNESS:
+                sim.channel(Orb::DARK, bc.monsters);
+                if (up) sim.darkImpulse();
+                break;
+            case CardId::FUSION:
+                sim.channel(Orb::FUSION, bc.monsters);
+                break;
+            case CardId::METEOR_STRIKE:
+                for (int k = 0; k < 3; ++k) sim.channel(Orb::FUSION, bc.monsters);
+                break;
+            case CardId::RAINBOW:
+                sim.channel(Orb::LIGHTNING, bc.monsters);
+                sim.channel(Orb::FROST, bc.monsters);
+                sim.channel(Orb::DARK, bc.monsters);
+                break;
+            case CardId::TEMPEST: {
+                const int n = std::max(0, p.energy + (hasChemX ? 2 : 0) + (up ? 1 : 0));
+                for (int k = 0; k < n; ++k) sim.channel(Orb::LIGHTNING, bc.monsters);
+                break;
+            }
+            case CardId::ELECTRODYNAMICS:
+                sim.electro = true;
+                for (int k = 0; k < (up ? 3 : 2); ++k) sim.channel(Orb::LIGHTNING, bc.monsters);
+                break;
+            case CardId::DUALCAST:
+                sim.evokeSlot0(false, bc.monsters);
+                sim.evokeSlot0(true, bc.monsters);
+                break;
+            case CardId::MULTI_CAST: {
+                const int n = std::max(0, p.energy + (hasChemX ? 2 : 0) + (up ? 1 : 0));
+                if (n > 0 && sim.slots > 0 && sim.orbs[0] != Orb::EMPTY) {
+                    for (int k = 0; k < n - 1; ++k) sim.evokeSlot0(false, bc.monsters);
+                    sim.evokeSlot0(true, bc.monsters);
+                }
+                break;
+            }
+            case CardId::RECURSION:
+                if (sim.slots > 0 && sim.orbs[0] != Orb::EMPTY) {
+                    const Orb savedOrb = sim.orbs[0];
+                    const int savedDark = sim.dark[0];
+                    sim.evokeSlot0(true, bc.monsters);
+                    sim.channel(savedOrb, bc.monsters, savedDark);
+                }
+                break;
+            case CardId::FISSION: {
+                const int n = sim.filledCount();
+                extraEnergy += n;
+                extraDraw += n;
+                if (up) {
+                    for (int k = 0; k < n; ++k) sim.evokeSlot0(true, bc.monsters);
+                } else {
+                    for (int k = 0; k < sim.slots; ++k) { sim.orbs[k] = Orb::EMPTY; sim.dark[k] = 0; }
+                }
+                break;
+            }
+            case CardId::DEFRAGMENT:
+                sim.addFocus(up ? 2 : 1, false);
+                break;
+            case CardId::BIASED_COGNITION:
+                sim.addFocus(up ? 5 : 4, false);
+                break;
+            case CardId::CONSUME:
+                sim.addFocus(up ? 3 : 2, false);
+                sim.decreaseSlots(1);
+                break;
+            case CardId::REPROGRAM:
+                sim.addFocus(up ? -2 : -1, true);
+                break;
+            case CardId::HYPERBEAM:
+                sim.addFocus(-3, true);
+                break;
+            case CardId::CAPACITOR:
+                sim.increaseSlots(up ? 3 : 2);
+                break;
+            case CardId::CHAOS:
+                // Random orb: do not peek RNG, only simulate deterministic overflow evoke if slots are full.
+                for (int k = 0; k < (up ? 2 : 1); ++k) {
+                    if (sim.slots > 0 && sim.filledCount() == sim.slots) sim.evokeSlot0(true, bc.monsters);
+                }
+                break;
+            default:
+                break;
+        }
+    };
 
     for (int h = 0; h < bc.cards.cardsInHand && h < 10; ++h) {
         const auto &card = bc.cards.hand[h];
@@ -1638,6 +1988,7 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
             case CardId::BOWLING_BASH: hits = std::max(1, aliveCount); break;
             case CardId::FINISHER: hits = std::max(0, static_cast<int>(p.attacksPlayedThisTurn)); break;
             case CardId::BARRAGE: hits = p.filledOrbCount(); break;
+            case CardId::THUNDER_STRIKE: hits = std::max(0, static_cast<int>(p.lightningChanneledThisCombat)); break;
             case CardId::BLIZZARD: baseDmg = p.frostChanneledThisCombat * (up ? 3 : 2); hits = 1; break;
             case CardId::MIND_BLAST: baseDmg = static_cast<int>(bc.cards.drawPile.size()); hits = 1; break;
             case CardId::CLAW:
@@ -1657,6 +2008,20 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
                 break;
             case CardId::REINFORCED_BODY:
                 cardBlock = bc.calculateCardBlock(up ? 9 : 7) * std::max(0, p.energy + (hasChemX ? 2 : 0)) * plays;
+                break;
+            case CardId::GENETIC_ALGORITHM:
+                cardBlock = bc.calculateCardBlock(std::max(0, static_cast<int>(card.specialData))) * plays;
+                break;
+            case CardId::STEAM_BARRIER: {
+                int sb = 0;
+                for (int pl = 0; pl < plays; ++pl) {
+                    sb += std::max(0, bc.calculateCardBlock((up ? 8 : 6) - card.specialData - pl));
+                }
+                cardBlock = sb;
+                break;
+            }
+            case CardId::STACK:
+                cardBlock = bc.calculateCardBlock(static_cast<int>(bc.cards.discardPile.size()) + (up ? 3 : 0)) * plays;
                 break;
             case CardId::SECOND_WIND: {
                 int nonAtk = 0;
@@ -1687,11 +2052,21 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
             if (card.doesExhaust()) riderBlock += fnpAmt;
             if (card.id == CardId::FIEND_FIRE) riderBlock += fnpAmt * std::max(0, bc.cards.cardsInHand - 1);
         }
-        const int totalBlock = noBlock ? 0 : (cardBlock + riderBlock);
+        const int baseTotalBlock = noBlock ? 0 : (cardBlock + riderBlock);
+        const int extraBuffers = (card.id == CardId::BUFFER) ? ((up ? 2 : 1) * plays) : 0;
 
         const int selfLoss = std::max(0, static_cast<int>(facts[6])) * plays;
-        const int baseEnergyGain = std::max(0, static_cast<int>(facts[5])) * plays;
-        const int baseDraw = std::max(0, static_cast<int>(facts[4])) * plays;
+        int baseEnergyGain = std::max(0, static_cast<int>(facts[5])) * plays;
+        int baseDraw = std::max(0, static_cast<int>(facts[4])) * plays;
+        if (type == CardType::POWER && heatsinkAmt > 0) baseDraw += heatsinkAmt * plays;
+        if (card.id == CardId::COMPILE_DRIVER) baseDraw += baseOrbSim.distinctTypes() * plays;
+        else if (card.id == CardId::FTL && p.cardsPlayedThisTurn < (up ? 4 : 3)) baseDraw += plays;
+        else if (card.id == CardId::AGGREGATE) baseEnergyGain += (static_cast<int>(bc.cards.drawPile.size()) / (up ? 3 : 4)) * plays;
+        else if (card.id == CardId::DOUBLE_ENERGY) {
+            const int effCost = card.isFreeToPlay(bc) ? 0 : std::max(0, static_cast<int>(card.costForTurn));
+            int curE = std::max(0, p.energy - effCost);
+            for (int pl = 0; pl < plays; ++pl) { baseEnergyGain += curE; curE *= 2; }
+        }
         const bool appliesWeak = facts[33] > 0;
         const int burnRemoved = (card.id == CardId::FIEND_FIRE) ? baseHandBurn : 0;
 
@@ -1700,15 +2075,10 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
                 const int action = ACT_PLAY + 5 * h + t;
                 if (!valid[action]) continue;
                 const auto &m = bc.monsters.arr[t];
+                OrbSim sim = baseOrbSim;
                 int tHits = hits;
                 if (card.id == CardId::BANE && m.hasStatusInternal(MonsterStatus::POISON)) tHits = 2;
                 int singleHit = 0, hpLoss = 0, kills = 0;
-                std::uint8_t killedMask = 0;
-                if (baseDmg > 0 && tHits > 0) {
-                    singleHit = bc.calculateCardDamage(card, t, baseDmg + extraStr);
-                    hpLoss = applyHitsToMonster(m, singleHit, tHits * plays, type == CardType::ATTACK);
-                    if (hpLoss >= m.curHp && m.curHp > 0) { kills = 1; killedMask |= static_cast<std::uint8_t>(1U << t); }
-                }
                 int energyGain = baseEnergyGain;
                 int drawGain = baseDraw;
                 if (card.id == CardId::DROPKICK && m.hasStatusInternal(MonsterStatus::VULNERABLE)) {
@@ -1716,14 +2086,38 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
                 } else if (card.id == CardId::HEEL_HOOK && m.hasStatusInternal(MonsterStatus::WEAK)) {
                     energyGain += plays; drawGain += plays;
                 }
-                const std::uint8_t weakMask = appliesWeak ? static_cast<std::uint8_t>(1U << t) : 0;
-                const int eotLoss = predictEndTurn(totalBlock, killedMask, weakMask, selfLoss, true, -1, burnRemoved);
+                for (int pl = 0; pl < plays; ++pl) {
+                    if (card.id == CardId::MELTER && t < sim.monCount) sim.monBlock[t] = 0;
+                    if (baseDmg > 0 && tHits > 0) {
+                        singleHit = bc.calculateCardDamage(card, t, baseDmg + extraStr);
+                        const int beforeKills = kills;
+                        sim.applyDirectHits(t, singleHit, tHits, type == CardType::ATTACK, hasBoot, hpLoss, kills);
+                        if (card.id == CardId::SUNDER && kills > beforeKills) energyGain += 3;
+                    }
+                    if (card.id == CardId::BULLSEYE) sim.lockOnAddedMask |= static_cast<std::uint8_t>(1U << t);
+                    applyCardOrbEffect(sim, card.id, up != 0, energyGain, drawGain);
+                }
+                if (type == CardType::POWER && stormAmt > 0) {
+                    for (int s = 0; s < stormAmt * plays; ++s) sim.channel(Orb::LIGHTNING, bc.monsters);
+                }
+                const int totalBlock = noBlock ? 0 : (baseTotalBlock + sim.extraBlock);
+                energyGain += sim.extraEnergy;
+                const int totalHpLoss = hpLoss + sim.extraDmgTotal;
+                const int totalHits = (baseDmg > 0 && tHits > 0 ? tHits * plays : 0) + sim.extraHits;
+                const int totalKills = kills + sim.extraKills;
+                const int bestSingle = std::max(singleHit, sim.maxOrbHit);
+                const int orbEotBlock = sim.endOfTurnOrbs(bc.monsters);
+                const bool weakOnTarget = (appliesWeak && card.id != CardId::GO_FOR_THE_EYES)
+                                          || (card.id == CardId::GO_FOR_THE_EYES && monHits[t] > 0);
+                const std::uint8_t weakMask = weakOnTarget ? static_cast<std::uint8_t>(1U << t) : 0;
+                const int eotLoss = predictEndTurn(totalBlock, orbEotBlock, extraBuffers, sim.killedMask,
+                                                   weakMask, selfLoss, true, -1, burnRemoved);
                 auto *pv = out + action * ACTION_PREVIEW_W;
                 pv[0] = 1.0f;
-                pv[1] = static_cast<float>(singleHit);
-                pv[2] = static_cast<float>(tHits * plays);
-                pv[3] = static_cast<float>(hpLoss);
-                pv[4] = static_cast<float>(kills);
+                pv[1] = static_cast<float>(bestSingle);
+                pv[2] = static_cast<float>(totalHits);
+                pv[3] = static_cast<float>(totalHpLoss);
+                pv[4] = static_cast<float>(totalKills);
                 pv[5] = static_cast<float>(totalBlock);
                 pv[6] = static_cast<float>(selfLoss);
                 pv[7] = static_cast<float>(energyGain);
@@ -1736,51 +2130,63 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
         } else {
             const int action = ACT_PLAY + 5 * h;
             if (!valid[action]) continue;
+            OrbSim sim = baseOrbSim;
             int maxSingleHit = 0, totalHpLoss = 0, kills = 0;
-            std::uint8_t killedMask = 0;
+            int energyGain = baseEnergyGain;
+            int drawGain = baseDraw;
             std::uint8_t weakMask = 0;
             if (appliesWeak && isAoe) {
                 for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
                     if (!bc.monsters.arr[t].isDeadOrEscaped()) weakMask |= static_cast<std::uint8_t>(1U << t);
                 }
             }
-            if (baseDmg > 0 && hits > 0) {
-                if (isAoe || (isRandom && aliveCount == 1)) {
-                    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
-                        const auto &m = bc.monsters.arr[t];
-                        if (!m.isTargetable()) continue;
-                        const int sh = bc.calculateCardDamage(card, t, baseDmg + extraStr);
-                        maxSingleHit = std::max(maxSingleHit, sh);
-                        const int hl = applyHitsToMonster(m, sh, hits * plays, type == CardType::ATTACK);
-                        totalHpLoss += hl;
-                        if (hl >= m.curHp && m.curHp > 0) { ++kills; killedMask |= static_cast<std::uint8_t>(1U << t); }
+            for (int pl = 0; pl < plays; ++pl) {
+                if (baseDmg > 0 && hits > 0) {
+                    if (isAoe || (isRandom && sim.alive == 1)) {
+                        for (int t = 0; t < sim.monCount; ++t) {
+                            if (!sim.monAlive[t] || !bc.monsters.arr[t].isTargetable()) continue;
+                            const int sh = bc.calculateCardDamage(card, t, baseDmg + extraStr);
+                            maxSingleHit = std::max(maxSingleHit, sh);
+                            sim.applyDirectHits(t, sh, hits, type == CardType::ATTACK, hasBoot, totalHpLoss, kills);
+                        }
+                    } else if (isRandom && sim.alive > 1) {
+                        // Expected damage across targetable enemies; conservative kills = 0.
+                        float expSum = 0.0f;
+                        int nTgt = 0;
+                        for (int t = 0; t < sim.monCount; ++t) {
+                            if (!sim.monAlive[t] || !bc.monsters.arr[t].isTargetable()) continue;
+                            const int sh = bc.calculateCardDamage(card, t, baseDmg + extraStr);
+                            maxSingleHit = std::max(maxSingleHit, sh);
+                            expSum += static_cast<float>(sh);
+                            ++nTgt;
+                        }
+                        if (nTgt > 0) totalHpLoss += static_cast<int>((expSum / nTgt) * hits);
                     }
-                } else if (isRandom && aliveCount > 1) {
-                    // Expected damage across targetable enemies; conservative kills = 0
-                    float expSum = 0.0f;
-                    int nTgt = 0;
-                    for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
-                        const auto &m = bc.monsters.arr[t];
-                        if (!m.isTargetable()) continue;
-                        const int sh = bc.calculateCardDamage(card, t, baseDmg + extraStr);
-                        maxSingleHit = std::max(maxSingleHit, sh);
-                        expSum += static_cast<float>(sh);
-                        ++nTgt;
-                    }
-                    if (nTgt > 0) totalHpLoss = static_cast<int>((expSum / nTgt) * hits * plays);
                 }
+                applyCardOrbEffect(sim, card.id, up != 0, energyGain, drawGain);
             }
-            const int eotLoss = predictEndTurn(totalBlock, killedMask, weakMask, selfLoss, true, -1, burnRemoved);
+            if (type == CardType::POWER && stormAmt > 0) {
+                for (int s = 0; s < stormAmt * plays; ++s) sim.channel(Orb::LIGHTNING, bc.monsters);
+            }
+            const int totalBlock = noBlock ? 0 : (baseTotalBlock + sim.extraBlock);
+            energyGain += sim.extraEnergy;
+            totalHpLoss += sim.extraDmgTotal;
+            const int totalHits = (baseDmg > 0 && hits > 0 ? hits * plays : 0) + sim.extraHits;
+            const int totalKills = kills + sim.extraKills;
+            maxSingleHit = std::max(maxSingleHit, sim.maxOrbHit);
+            const int orbEotBlock = sim.endOfTurnOrbs(bc.monsters);
+            const int eotLoss = predictEndTurn(totalBlock, orbEotBlock, extraBuffers, sim.killedMask,
+                                               weakMask, selfLoss, true, -1, burnRemoved);
             auto *pv = out + action * ACTION_PREVIEW_W;
             pv[0] = 1.0f;
             pv[1] = static_cast<float>(maxSingleHit);
-            pv[2] = static_cast<float>(hits * plays);
+            pv[2] = static_cast<float>(totalHits);
             pv[3] = static_cast<float>(totalHpLoss);
-            pv[4] = static_cast<float>(kills);
+            pv[4] = static_cast<float>(totalKills);
             pv[5] = static_cast<float>(totalBlock);
             pv[6] = static_cast<float>(selfLoss);
-            pv[7] = static_cast<float>(baseEnergyGain);
-            pv[8] = static_cast<float>(baseDraw);
+            pv[7] = static_cast<float>(energyGain);
+            pv[8] = static_cast<float>(drawGain);
             if (eotLoss >= 0) {
                 pv[9] = static_cast<float>(eotLoss);
                 pv[10] = static_cast<float>(std::max(0, p.curHp - eotLoss));
@@ -1788,7 +2194,7 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
         }
     }
 
-    // Combat potion previews (Fire, Explosive, Block, Energy, Swift, Weak)
+    // Combat potion previews (Fire, Explosive, Block, Energy, Swift, Weak, Focus, Capacity, Essence of Darkness)
     const int bark = p.hasRelicRuntime(RelicId::SACRED_BARK) ? 2 : 1;
     for (int s = 0; s < bc.potionCapacity && s < 5; ++s) {
         const auto pot = bc.potions[s];
@@ -1797,13 +2203,13 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
             for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
                 const int action = ACT_POTION + 5 * s + t;
                 if (!valid[action]) continue;
-                const auto &m = bc.monsters.arr[t];
+                OrbSim sim = baseOrbSim;
                 int dmg = (pot == Potion::FIRE_POTION) ? (20 * bark) : 0;
-                int hpLoss = dmg > 0 ? applyHitsToMonster(m, dmg, 1, false) : 0;
-                int kills = (hpLoss >= m.curHp && m.curHp > 0) ? 1 : 0;
-                std::uint8_t kMask = kills ? static_cast<std::uint8_t>(1U << t) : 0;
-                std::uint8_t wMask = (pot == Potion::WEAK_POTION) ? static_cast<std::uint8_t>(1U << t) : 0;
-                const int eotLoss = predictEndTurn(0, kMask, wMask, 0, false, 0, 0);
+                int hpLoss = 0, kills = 0;
+                if (dmg > 0) sim.applyDirectHits(t, dmg, 1, false, hasBoot, hpLoss, kills);
+                const int orbEotBlock = sim.endOfTurnOrbs(bc.monsters);
+                const std::uint8_t wMask = (pot == Potion::WEAK_POTION) ? static_cast<std::uint8_t>(1U << t) : 0;
+                const int eotLoss = predictEndTurn(0, orbEotBlock, 0, sim.killedMask, wMask, 0, false, 0, 0);
                 auto *pv = out + action * ACTION_PREVIEW_W;
                 pv[0] = 1.0f;
                 pv[1] = static_cast<float>(dmg);
@@ -1818,16 +2224,13 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
         } else {
             const int action = ACT_POTION + 5 * s;
             if (!valid[action]) continue;
+            OrbSim sim = baseOrbSim;
             int dmg = 0, hpLoss = 0, kills = 0, pBlock = 0, pEnergy = 0, pDraw = 0;
-            std::uint8_t kMask = 0;
             if (pot == Potion::EXPLOSIVE_POTION) {
                 dmg = 10 * bark;
-                for (int t = 0; t < bc.monsters.monsterCount && t < 5; ++t) {
-                    const auto &m = bc.monsters.arr[t];
-                    if (!m.isTargetable()) continue;
-                    const int hl = applyHitsToMonster(m, dmg, 1, false);
-                    hpLoss += hl;
-                    if (hl >= m.curHp && m.curHp > 0) { ++kills; kMask |= static_cast<std::uint8_t>(1U << t); }
+                for (int t = 0; t < sim.monCount; ++t) {
+                    if (!sim.monAlive[t] || !bc.monsters.arr[t].isTargetable()) continue;
+                    sim.applyDirectHits(t, dmg, 1, false, hasBoot, hpLoss, kills);
                 }
             } else if (pot == Potion::BLOCK_POTION) {
                 pBlock = noBlock ? 0 : 12 * bark;
@@ -1835,17 +2238,33 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
                 pEnergy = 2 * bark;
             } else if (pot == Potion::SWIFT_POTION) {
                 pDraw = 3 * bark;
+            } else if (pot == Potion::FOCUS_POTION) {
+                sim.addFocus(2 * bark, false);
+            } else if (pot == Potion::POTION_OF_CAPACITY) {
+                sim.increaseSlots(2 * bark);
+            } else if (pot == Potion::ESSENCE_OF_DARKNESS) {
+                const int origSlots = sim.slots;
+                for (int i = 0; i < origSlots; ++i) {
+                    for (int j = 0; j < bark; ++j) sim.channel(Orb::DARK, bc.monsters);
+                }
             } else {
                 continue;
             }
-            const int eotLoss = predictEndTurn(pBlock, kMask, 0, 0, false, 0, 0);
+            const int totalBlock = noBlock ? 0 : (pBlock + sim.extraBlock);
+            pEnergy += sim.extraEnergy;
+            hpLoss += sim.extraDmgTotal;
+            kills += sim.extraKills;
+            const int bestSingle = std::max(dmg, sim.maxOrbHit);
+            const int totalHits = (dmg > 0 ? 1 : 0) + sim.extraHits;
+            const int orbEotBlock = sim.endOfTurnOrbs(bc.monsters);
+            const int eotLoss = predictEndTurn(totalBlock, orbEotBlock, 0, sim.killedMask, 0, 0, false, 0, 0);
             auto *pv = out + action * ACTION_PREVIEW_W;
             pv[0] = 1.0f;
-            pv[1] = static_cast<float>(dmg);
-            pv[2] = dmg > 0 ? 1.0f : 0.0f;
+            pv[1] = static_cast<float>(bestSingle);
+            pv[2] = static_cast<float>(totalHits);
             pv[3] = static_cast<float>(hpLoss);
             pv[4] = static_cast<float>(kills);
-            pv[5] = static_cast<float>(pBlock);
+            pv[5] = static_cast<float>(totalBlock);
             pv[7] = static_cast<float>(pEnergy);
             pv[8] = static_cast<float>(pDraw);
             if (eotLoss >= 0) {
@@ -1856,7 +2275,9 @@ void Env::actionPreviews(float *out, const std::uint8_t *valid) const {
     }
 
     if (!valid[ACT_END_TURN]) return;
-    const int baseEot = predictEndTurn(0, 0, 0, 0, false, 0, 0);
+    OrbSim endSim = baseOrbSim;
+    const int endOrbBlock = endSim.endOfTurnOrbs(bc.monsters);
+    const int baseEot = predictEndTurn(0, endOrbBlock, 0, endSim.killedMask, 0, 0, false, 0, 0);
     if (baseEot < 0) return;
     auto *preview = out + ACT_END_TURN * ACTION_PREVIEW_W;
     preview[0] = 1.0f;
