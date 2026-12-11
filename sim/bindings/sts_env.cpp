@@ -185,7 +185,15 @@ struct VecEnv {
     int runSlots;
     int poolCapacity = 0;
     double practiceBossFraction = -1.0;
+    double practiceMixFraction = 0.0;
+    double practiceSynergyShare = 0.0;
+    double practiceBankShare = 0.0;
     std::array<double, 4> practiceActWeights{};
+    struct PracticeDeckTemplate {
+        std::vector<std::pair<CardId, int>> cards;
+        std::vector<RelicId> relics;
+    };
+    std::vector<PracticeDeckTemplate> practiceDeckBank;
     struct PracticeSnapshot {
         std::shared_ptr<const GameContext> state;
         int attempts = 0;
@@ -242,6 +250,9 @@ struct VecEnv {
         runSlots = fullRuns;
         poolCapacity = capacity;
         practiceBossFraction = -1.0;
+        practiceMixFraction = 0.0;
+        practiceSynergyShare = 0.0;
+        practiceBankShare = 0.0;
         for (int i = 0; i < n; ++i) envs[i].captureCombatStart = i < runSlots;
     }
 
@@ -258,6 +269,65 @@ struct VecEnv {
         activePractice.resize(n);
         finishedPractice.resize(n);
     }
+
+    void configurePracticeMix(double mixFraction, double synergyShare, double bankShare = 0.0) {
+        if (!std::isfinite(mixFraction) || !(mixFraction >= 0.0 && mixFraction <= 1.0) ||
+            !std::isfinite(synergyShare) || !(synergyShare >= 0.0 && synergyShare <= 1.0) ||
+            !std::isfinite(bankShare) || !(bankShare >= 0.0 && bankShare <= 1.0) ||
+            synergyShare + bankShare > 1.0 + 1e-9) {
+            throw std::invalid_argument("practice_mix_fraction, synergy_share, bank_share must be in [0, 1] with synergy_share + bank_share <= 1");
+        }
+        practiceMixFraction = mixFraction;
+        practiceSynergyShare = synergyShare;
+        practiceBankShare = bankShare;
+    }
+
+    static bool isSafeScreenlessRelic(RelicId r) {
+        if (r == RelicId::INVALID) return false;
+        switch (r) {
+            case RelicId::ASTROLABE:
+            case RelicId::BOTTLED_FLAME:
+            case RelicId::BOTTLED_LIGHTNING:
+            case RelicId::BOTTLED_TORNADO:
+            case RelicId::CALLING_BELL:
+            case RelicId::CAULDRON:
+            case RelicId::DOLLYS_MIRROR:
+            case RelicId::EMPTY_CAGE:
+            case RelicId::NEOWS_LAMENT:
+            case RelicId::ORRERY:
+            case RelicId::PANDORAS_BOX:
+            case RelicId::TINY_HOUSE:
+            case RelicId::WAR_PAINT:
+            case RelicId::WHETSTONE:
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    void setPracticeDeckBank(
+        const std::vector<std::pair<std::vector<std::pair<int, int>>, std::vector<int>>> &templates) {
+        practiceDeckBank.clear();
+        practiceDeckBank.reserve(templates.size());
+        const int maxCard = static_cast<int>(std::size(cardNames));
+        const int maxRelic = static_cast<int>(RelicId::INVALID);
+        for (const auto &entry : templates) {
+            PracticeDeckTemplate tpl;
+            for (const auto &cu : entry.first) {
+                if (cu.first <= 0 || cu.first >= maxCard) continue;
+                tpl.cards.emplace_back(static_cast<CardId>(cu.first), std::max(0, std::min(cu.second, 20)));
+            }
+            if (tpl.cards.size() < 5) continue;
+            for (const int rid : entry.second) {
+                if (rid < 0 || rid >= maxRelic) continue;
+                const auto r = static_cast<RelicId>(rid);
+                if (isSafeScreenlessRelic(r)) tpl.relics.push_back(r);
+            }
+            practiceDeckBank.push_back(std::move(tpl));
+        }
+    }
+
+    int practiceDeckBankSize() const { return static_cast<int>(practiceDeckBank.size()); }
 
     int practicePoolSize() const {
         int total = 0;
@@ -276,54 +346,349 @@ struct VecEnv {
         }
     }
 
-    bool startSyntheticBoss(int i, int act, std::mt19937_64 &rng) {
+    static bool isBasicStrikeOrDefend(CardId id) {
+        switch (id) {
+            case CardId::STRIKE_RED:
+            case CardId::DEFEND_RED:
+            case CardId::STRIKE_GREEN:
+            case CardId::DEFEND_GREEN:
+            case CardId::STRIKE_BLUE:
+            case CardId::DEFEND_BLUE:
+            case CardId::STRIKE_PURPLE:
+            case CardId::DEFEND_PURPLE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static int addSynergyPack(GameContext &state, CharacterClass cc, int act, std::mt19937_64 &rng) {
+        const int target = act <= 1 ? 2 : (act == 2 ? 3 : 4);
+        std::vector<CardId> core;
+        std::vector<CardId> support;
+        if (cc == CharacterClass::IRONCLAD) {
+            switch (rng() % 4) {
+                case 0:  // Exhaust block/draw engine
+                    core = {CardId::CORRUPTION, CardId::FEEL_NO_PAIN, CardId::DARK_EMBRACE,
+                            CardId::BURNING_PACT, CardId::TRUE_GRIT, CardId::SECOND_WIND};
+                    support = {CardId::SHRUG_IT_OFF, CardId::POWER_THROUGH, CardId::IMPERVIOUS, CardId::FLAME_BARRIER};
+                    break;
+                case 1:  // Barricade / block scaling
+                    core = {CardId::BARRICADE, CardId::ENTRENCH, CardId::BODY_SLAM,
+                            CardId::IMPERVIOUS, CardId::SHRUG_IT_OFF, CardId::FLAME_BARRIER, CardId::POWER_THROUGH};
+                    break;
+                case 2:  // Mitigation / weak / draw control
+                    core = {CardId::DISARM, CardId::SHOCKWAVE, CardId::FLAME_BARRIER,
+                            CardId::METALLICIZE, CardId::GHOSTLY_ARMOR, CardId::BATTLE_TRANCE, CardId::SHRUG_IT_OFF};
+                    break;
+                default:  // Strength + sustain
+                    core = {CardId::INFLAME, CardId::SPOT_WEAKNESS, CardId::DEMON_FORM,
+                            CardId::LIMIT_BREAK, CardId::REAPER, CardId::FEED, CardId::OFFERING};
+                    support = {CardId::SHRUG_IT_OFF, CardId::BATTLE_TRANCE, CardId::FLAME_BARRIER};
+                    break;
+            }
+        } else if (cc == CharacterClass::SILENT) {
+            if (rng() & 1) {
+                core = {CardId::FOOTWORK, CardId::LEG_SWEEP, CardId::NOXIOUS_FUMES,
+                        CardId::DEADLY_POISON, CardId::BOUNCING_FLASK, CardId::CATALYST, CardId::PIERCING_WAIL};
+            } else {
+                core = {CardId::ACROBATICS, CardId::CALCULATED_GAMBLE, CardId::BACKFLIP,
+                        CardId::FOOTWORK, CardId::AFTER_IMAGE, CardId::BLUR, CardId::REFLEX};
+            }
+        } else if (cc == CharacterClass::DEFECT) {
+            if (rng() & 1) {
+                core = {CardId::DEFRAGMENT, CardId::GLACIER, CardId::COOLHEADED,
+                        CardId::CAPACITOR, CardId::LOOP, CardId::BIASED_COGNITION, CardId::EQUILIBRIUM};
+            } else {
+                core = {CardId::DEFRAGMENT, CardId::ELECTRODYNAMICS, CardId::BALL_LIGHTNING,
+                        CardId::COLD_SNAP, CardId::SKIM, CardId::HOLOGRAM, CardId::ECHO_FORM};
+            }
+        } else {
+            core = {CardId::MENTAL_FORTRESS, CardId::TALK_TO_THE_HAND, CardId::TANTRUM,
+                    CardId::INNER_PEACE, CardId::FEAR_NO_EVIL, CardId::RUSHDOWN,
+                    CardId::WALLOP, CardId::HALT, CardId::SCRAWL, CardId::EMPTY_MIND, CardId::PROTECT};
+        }
+        std::shuffle(core.begin(), core.end(), rng);
+        int added = 0;
+        const int coreCount = std::min(static_cast<int>(core.size()), support.empty() ? target : std::max(2, target - 1));
+        for (int k = 0; k < coreCount; ++k) {
+            state.deck.obtainRaw(Card(core[k]));
+            ++added;
+        }
+        if (!support.empty() && added < target) {
+            std::shuffle(support.begin(), support.end(), rng);
+            for (int k = 0; k < static_cast<int>(support.size()) && added < target; ++k) {
+                state.deck.obtainRaw(Card(support[k]));
+                ++added;
+            }
+        }
+        return added;
+    }
+
+    static void addSafeBossRelics(GameContext &state, CharacterClass cc, int act, std::mt19937_64 &rng) {
+        if (act < 2) return;
+        std::vector<RelicId> pool = {
+            RelicId::COFFEE_DRIPPER, RelicId::CURSED_KEY, RelicId::ECTOPLASM,
+            RelicId::FUSION_HAMMER, RelicId::PHILOSOPHERS_STONE, RelicId::SLAVERS_COLLAR,
+            RelicId::SOZU, RelicId::VELVET_CHOKER, RelicId::SNECKO_EYE,
+            RelicId::RUNIC_PYRAMID, RelicId::SACRED_BARK, RelicId::BUSTED_CROWN,
+        };
+        if (cc == CharacterClass::IRONCLAD) {
+            pool.push_back(RelicId::BLACK_BLOOD);
+            pool.push_back(RelicId::MARK_OF_PAIN);
+            pool.push_back(RelicId::RUNIC_CUBE);
+        } else if (cc == CharacterClass::SILENT) {
+            pool.push_back(RelicId::RING_OF_THE_SERPENT);
+        } else if (cc == CharacterClass::DEFECT) {
+            pool.push_back(RelicId::FROZEN_CORE);
+        } else if (cc == CharacterClass::WATCHER) {
+            pool.push_back(RelicId::HOLY_WATER);
+        }
+        std::shuffle(pool.begin(), pool.end(), rng);
+        const int want = act == 2 ? 1 : (1 + static_cast<int>(rng() & 1));
+        int added = 0;
+        for (RelicId r : pool) {
+            if (added >= want) break;
+            if (!state.hasRelic(r)) {
+                state.obtainRelic(r);
+                ++added;
+            }
+        }
+    }
+
+    static MonsterEncounter pickSyntheticEncounter(const GameContext &state, int act, int tier, int asc,
+                                                   std::mt19937_64 &rng) {
+        if (tier == 2) {
+            if (act == 3 && asc >= 20 && state.secondBoss != MonsterEncounter::INVALID && (rng() & 1)) {
+                return state.secondBoss;
+            }
+            return state.boss;
+        }
+        if (tier == 1) {
+            if (!state.eliteMonsterList.empty()) {
+                return state.eliteMonsterList[rng() % state.eliteMonsterList.size()];
+            }
+            return state.boss;
+        }
+        if (!state.monsterList.empty()) {
+            const std::size_t skip = state.monsterList.size() > 3 ? 2 : 0;
+            return state.monsterList[skip + (rng() % (state.monsterList.size() - skip))];
+        }
+        return state.boss;
+    }
+
+    static void applyActRoomFloor(GameContext &state, int act, int tier, std::mt19937_64 &rng) {
+        if (act > 1) state.transitionToAct(act);
+        if (tier == 2) {
+            state.curRoom = Room::BOSS;
+            state.floorNum = act == 4 ? 55 : 17 * act - 1;
+        } else if (tier == 1) {
+            state.curRoom = Room::ELITE;
+            state.floorNum = act == 4 ? 54 : (act - 1) * 17 + 7 + static_cast<int>(rng() % 7);
+        } else {
+            state.curRoom = Room::MONSTER;
+            state.floorNum = (act - 1) * 17 + 4 + static_cast<int>(rng() % 10);
+        }
+    }
+
+    static void removeRandomBasics(GameContext &state, int act, std::mt19937_64 &rng) {
+        // Wide removal span to cover thin decks (heavy shop/event removes) and thick decks (few removes).
+        const int minRemove = act >= 3 ? 1 : 0;
+        const int maxRemove = act == 4 ? 6 : (act == 3 ? 5 : (act == 2 ? 4 : 2));
+        const int removals = minRemove + static_cast<int>(rng() % (maxRemove - minRemove + 1));
+        for (int r = 0; r < removals; ++r) {
+            std::vector<int> basics;
+            for (int k = 0; k < static_cast<int>(state.deck.cards.size()); ++k) {
+                if (isBasicStrikeOrDefend(state.deck.cards[k].getId())) basics.push_back(k);
+            }
+            if (basics.size() <= 2) break;
+            state.deck.remove(state, basics[rng() % basics.size()]);
+        }
+    }
+
+    static void obtainCardWithUpgrades(GameContext &state, CardId id, int upgrades) {
+        if (static_cast<int>(state.deck.cards.size()) >= Deck::MAX_SIZE) return;
+        Card c(id);
+        for (int u = 0; u < upgrades && c.canUpgrade(); ++u) c.upgrade();
+        state.deck.obtainRaw(c);
+    }
+
+    bool startBankCombat(int i, int act, int tier, std::mt19937_64 &rng) {
+        if (practiceDeckBank.empty()) return false;
+        if (act == 4 && tier == 0) tier = 1;
+        const auto &tpl = practiceDeckBank[rng() % practiceDeckBank.size()];
+
         GameContext state(chars[i], rng(), asc);
         state.setFinalActAvailable(finalAct);
-        if (act > 1) state.transitionToAct(act);
-        state.floorNum = act == 4 ? 55 : 17 * act - 1;
-        state.curRoom = Room::BOSS;
+        applyActRoomFloor(state, act, tier, rng);
 
-        const int extraCards = 5 + 6 * (act - 1) + static_cast<int>(rng() % 5);
-        for (int k = 0; k < extraCards; ++k) {
-            state.deck.obtainRaw(Card(getTrulyRandomCard(state.cardRng, chars[i])));
+        std::vector<std::pair<CardId, int>> nonBasics;
+        for (const auto &cu : tpl.cards) {
+            if (!isBasicStrikeOrDefend(cu.first) && cu.first != CardId::ASCENDERS_BANE) {
+                nonBasics.push_back(cu);
+            }
         }
-        std::bernoulli_distribution upgrade(0.15 + 0.15 * (act - 1));
+
+        if (act >= 3) {
+            state.deck = Deck{};
+            std::vector<std::pair<CardId, int>> chosen = tpl.cards;
+            // With 50% probability drop 1-2 non-basic cards to simulate incomplete real runs.
+            if (nonBasics.size() > 6 && (rng() & 1)) {
+                const int drops = 1 + static_cast<int>(rng() & 1);
+                for (int d = 0; d < drops; ++d) {
+                    std::vector<std::size_t> idxs;
+                    for (std::size_t k = 0; k < chosen.size(); ++k) {
+                        if (!isBasicStrikeOrDefend(chosen[k].first) && chosen[k].first != CardId::ASCENDERS_BANE) {
+                            idxs.push_back(k);
+                        }
+                    }
+                    if (idxs.size() <= 5) break;
+                    chosen.erase(chosen.begin() + static_cast<std::ptrdiff_t>(idxs[rng() % idxs.size()]));
+                }
+            }
+            bool hasBane = false;
+            for (const auto &cu : chosen) {
+                if (cu.first == CardId::ASCENDERS_BANE) hasBane = true;
+                obtainCardWithUpgrades(state, cu.first, cu.second);
+            }
+            if (asc >= 10 && !hasBane) obtainCardWithUpgrades(state, CardId::ASCENDERS_BANE, 0);
+        } else {
+            // Act 1 / Act 2: realistic mid-run subsample of the winning deck's non-basic cards.
+            removeRandomBasics(state, act, rng);
+            std::shuffle(nonBasics.begin(), nonBasics.end(), rng);
+            const int targetMin = act == 1 ? 4 : 9;
+            const int targetMax = act == 1 ? 10 : 17;
+            const int want = std::min(static_cast<int>(nonBasics.size()),
+                                      targetMin + static_cast<int>(rng() % (targetMax - targetMin + 1)));
+            for (int k = 0; k < want; ++k) {
+                int upg = nonBasics[k].second;
+                if (act == 1 && upg > 0 && (rng() & 1)) upg = 0;
+                obtainCardWithUpgrades(state, nonBasics[k].first, upg);
+            }
+        }
+
+        const int potionCount = static_cast<int>(rng() % (std::min(3, state.potionCapacity) + 1));
+        for (int k = 0; k < potionCount; ++k) state.obtainPotion(getRandomPotion(state.potionRng, chars[i]));
+
+        if (!tpl.relics.empty()) {
+            std::vector<RelicId> relics = tpl.relics;
+            if (act < 3) {
+                std::shuffle(relics.begin(), relics.end(), rng);
+                const std::size_t maxR = act == 1 ? (1 + (rng() % 3)) : (4 + (rng() % 4));
+                if (relics.size() > maxR) relics.resize(maxR);
+            } else if (act == 3 && relics.size() > 6) {
+                const std::size_t trim = rng() % 3;
+                relics.resize(relics.size() - trim);
+            }
+            for (RelicId r : relics) {
+                if (!state.hasRelic(r)) state.obtainRelic(r);
+            }
+        } else {
+            const int relicCount = (tier < 2 && act == 1 ? 0 : 1) + 2 * (act - 1) + static_cast<int>(rng() % 3);
+            for (int k = 0; k < relicCount; ++k) {
+                const auto rTier = returnRandomRelicTier(state.relicRng, std::min(act, 3));
+                state.obtainRelic(state.returnRandomScreenlessRelic(rTier));
+            }
+            addSafeBossRelics(state, chars[i], act, rng);
+        }
+
+        const double hpLow = act == 4 ? 0.60 : 0.55;
+        state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(hpLow, 1.0)(rng)));
+        state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, rng));
+        return envs[i].resetPractice(state, rng(), true, 3);
+    }
+
+    bool startSyntheticCombat(int i, int act, int tier, std::mt19937_64 &rng) {
+        if (act == 4 && tier == 0) tier = 1;  // Act 4 has Shield & Spear elite and The Heart boss only.
+
+        const double uSrc = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        const double bankEff = !practiceDeckBank.empty() ? practiceBankShare : 0.0;
+        if (bankEff > 0.0 && uSrc < bankEff) {
+            return startBankCombat(i, act, tier, rng);
+        }
+        const bool useSynergy = practiceSynergyShare > 0.0 && uSrc < bankEff + practiceSynergyShare;
+
+        GameContext state(chars[i], rng(), asc);
+        state.setFinalActAvailable(finalAct);
+        applyActRoomFloor(state, act, tier, rng);
+        removeRandomBasics(state, act, rng);
+
+        // Wide random deck thickness spanning thin (11-18), normal (18-28), and thick (28-38) decks.
+        const int minExtra = act == 1 ? 3 : (act == 2 ? 7 : (act == 3 ? 10 : 12));
+        const int maxExtra = act == 1 ? 11 : (act == 2 ? 20 : (act == 3 ? 28 : 32));
+        const int extraCards = minExtra + static_cast<int>(rng() % (maxExtra - minExtra + 1));
+        int seeded = 0;
+        if (useSynergy) {
+            seeded = addSynergyPack(state, chars[i], act, rng);
+        }
+        const int remaining = std::max(0, extraCards - seeded);
+        const double rareProb = act >= 3 ? 0.15 : 0.10;
+        const double uncommonProb = 0.35;
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        for (int k = 0; k < remaining; ++k) {
+            const double u = u01(rng);
+            const CardRarity rarity = u < rareProb ? CardRarity::RARE
+                                                   : (u < rareProb + uncommonProb ? CardRarity::UNCOMMON
+                                                                                  : CardRarity::COMMON);
+            obtainCardWithUpgrades(state, getRandomClassCardOfRarity(state.cardRng, chars[i], rarity), 0);
+        }
+
+        std::bernoulli_distribution upgrade(std::min(0.65, 0.15 + 0.15 * (act - 1)));
         for (int k = 0; k < static_cast<int>(state.deck.cards.size()); ++k) {
             if (state.deck.cards[k].canUpgrade() && upgrade(rng)) state.deck.upgrade(k);
         }
-        const int relicCount = 1 + 2 * (act - 1) + static_cast<int>(rng() % 3);
+
+        const int relicCount = (tier < 2 && act == 1 ? 0 : 1) + 2 * (act - 1) + static_cast<int>(rng() % 3);
         for (int k = 0; k < relicCount; ++k) {
-            const auto tier = returnRandomRelicTier(state.relicRng, act);
-            state.obtainRelic(state.returnRandomScreenlessRelic(tier));
+            const auto rTier = returnRandomRelicTier(state.relicRng, std::min(act, 3));
+            state.obtainRelic(state.returnRandomScreenlessRelic(rTier));
         }
         const int potionCount = static_cast<int>(rng() % (std::min(3, state.potionCapacity) + 1));
         for (int k = 0; k < potionCount; ++k) state.obtainPotion(getRandomPotion(state.potionRng, chars[i]));
-        state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(0.5, 1.0)(rng)));
-        state.enterBattle(state.boss);
-        return envs[i].resetPractice(state, rng());
+        addSafeBossRelics(state, chars[i], act, rng);
+
+        const double hpLow = act == 4 ? 0.60 : 0.55;
+        state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(hpLow, 1.0)(rng)));
+        state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, rng));
+        return envs[i].resetPractice(state, rng(), true, useSynergy ? 2 : 1);
     }
 
     bool startStratifiedPractice(int i, std::mt19937_64 &rng) {
         std::array<double, 12> nonBossWeights{};
-        std::array<double, 4> bossWeights = practiceActWeights;
-        if (!finalAct && combatPool[11].empty()) bossWeights[3] = 0.0;
+        std::array<double, 4> actWeights = practiceActWeights;
+        if (!finalAct && combatPool[11].empty()) actWeights[3] = 0.0;
+        const bool anyAct = std::any_of(actWeights.begin(), actWeights.end(), [](double w) { return w > 0; });
+
+        if (practiceMixFraction > 0.0 && anyAct && std::bernoulli_distribution(practiceMixFraction)(rng)) {
+            const int act = static_cast<int>(std::discrete_distribution<std::size_t>(actWeights.begin(), actWeights.end())(rng)) + 1;
+            const bool isBoss = std::bernoulli_distribution(practiceBossFraction)(rng);
+            const int tier = isBoss ? 2 : (act == 4 ? 1 : ((rng() & 1) ? 1 : 0));
+            return startSyntheticCombat(i, act, tier, rng);
+        }
+
         double nonBossTotal = 0.0;
         for (std::size_t j = 0; j < combatPool.size(); ++j) {
             const auto tier = j % 3;
             if (tier == 2 || combatPool[j].empty()) continue;
-            nonBossWeights[j] = practiceActWeights[j / 3] * (tier == 1 ? 2 : 1);
+            nonBossWeights[j] = actWeights[j / 3] * (tier == 1 ? 2 : 1);
             nonBossTotal += nonBossWeights[j];
         }
-        const bool bossAvailable = std::any_of(bossWeights.begin(), bossWeights.end(), [](double w) { return w > 0; });
-        const bool boss = bossAvailable && (nonBossTotal == 0.0 ? practiceBossFraction > 0.0
-                                                              : std::bernoulli_distribution(practiceBossFraction)(rng));
+        const bool boss = anyAct && (nonBossTotal == 0.0 ? practiceBossFraction > 0.0
+                                                         : std::bernoulli_distribution(practiceBossFraction)(rng));
         std::size_t index;
         if (boss) {
-            const auto act = std::discrete_distribution<std::size_t>(bossWeights.begin(), bossWeights.end())(rng);
+            const auto act = std::discrete_distribution<std::size_t>(actWeights.begin(), actWeights.end())(rng);
             index = act * 3 + 2;
-            if (combatPool[index].empty()) return startSyntheticBoss(i, static_cast<int>(act) + 1, rng);
+            if (combatPool[index].empty()) return startSyntheticCombat(i, static_cast<int>(act) + 1, 2, rng);
         } else {
-            if (nonBossTotal == 0.0) return false;
+            if (nonBossTotal == 0.0) {
+                if (practiceMixFraction > 0.0 && anyAct) {
+                    const int act = static_cast<int>(std::discrete_distribution<std::size_t>(actWeights.begin(), actWeights.end())(rng)) + 1;
+                    const int tier = act == 4 ? 1 : ((rng() & 1) ? 1 : 0);
+                    return startSyntheticCombat(i, act, tier, rng);
+                }
+                return false;
+            }
             index = std::discrete_distribution<std::size_t>(nonBossWeights.begin(), nonBossWeights.end())(rng);
         }
         const auto &bucket = combatPool[index];
@@ -339,7 +704,7 @@ struct VecEnv {
             }
             snapshot = bucket[std::discrete_distribution<std::size_t>(weights.begin(), weights.end())(rng)];
         }
-        if (!envs[i].resetPractice(*snapshot->state, rng())) return false;
+        if (!envs[i].resetPractice(*snapshot->state, rng(), false)) return false;
         if (boss) activePractice[i] = std::move(snapshot);
         return true;
     }
@@ -572,7 +937,10 @@ struct VecEnv {
             for (const auto &e : finished[i]) {
                 py::dict d;
                 if (e.practice) {
+                    static constexpr const char *const srcNames[] = {"real", "random", "synergy", "bank"};
                     d["practice"] = true;
+                    d["synthetic"] = e.practiceSynthetic;
+                    d["practice_source"] = srcNames[e.practiceSource < 4 ? e.practiceSource : 0];
                     d["seed"] = e.episode.seed;
                     d["source_seed"] = e.gc.seed;
                     d["won"] = e.won();
@@ -653,6 +1021,7 @@ PYBIND11_MODULE(sts_env, m) {
 
     // Name tables, indexed by the raw enum value (the observation stores value + 1).
     m.attr("CARD_NAMES") = names(cardNames);
+    m.attr("CARD_GAME_IDS") = names(cardStringIds);
     m.attr("CARD_IDS") = names(cardStringIds);   // the game's card ids
     {
         // What a card's text says, for an agent to read instead of learning it by playing the card: [upgraded][raw id]
@@ -717,6 +1086,7 @@ PYBIND11_MODULE(sts_env, m) {
         m.attr("POTION_FACT_NAMES") = py::tuple(potionNames_);
     }
     m.attr("RELIC_NAMES") = names(relicNames);
+    m.attr("RELIC_GAME_IDS") = names(relicIds);
     m.attr("POTION_NAMES") = names(potionNames);
     m.attr("MONSTER_NAMES") = names(monsterIdStrings);
     m.attr("ENCOUNTER_NAMES") = names(monsterEncounterStrings);
@@ -780,6 +1150,10 @@ PYBIND11_MODULE(sts_env, m) {
         .def("pop_episodes", &VecEnv::popEpisodes)
         .def("configure_practice", &VecEnv::configurePractice)
         .def("configure_practice_sampling", &VecEnv::configurePracticeSampling)
+        .def("configure_practice_mix", &VecEnv::configurePracticeMix,
+             py::arg("mix_fraction"), py::arg("synergy_share"), py::arg("bank_share") = 0.0)
+        .def("set_practice_deck_bank", &VecEnv::setPracticeDeckBank)
+        .def_property_readonly("practice_deck_bank_size", &VecEnv::practiceDeckBankSize)
         .def_property_readonly("practice_pool_size", &VecEnv::practicePoolSize)
         .def_readonly("practice", &VecEnv::practice)
         .def_readonly("obs", &VecEnv::obs)

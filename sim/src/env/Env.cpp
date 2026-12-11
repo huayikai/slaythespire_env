@@ -289,6 +289,8 @@ std::vector<CardId> Env::randomStartCards(std::uint64_t seed, CharacterClass cha
 void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, CharacterClass character,
                 const std::vector<CardId> &startCards, bool startThin) {
     practice = false;
+    practiceSynthetic = false;
+    practiceSource = 0;
     stalled = false;
     resetCombatGuards();
     combatStart.reset();
@@ -330,13 +332,15 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     afterGameStep();
 }
 
-bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed) {
+bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic, std::uint8_t source) {
     gc = snapshot;
     bc = BattleContext();
     bc.init(gc, gc.info.encounter, &seed);
     if (bc.outcome != Outcome::UNDECIDED) return false;
     inBattle = true;
     practice = true;
+    practiceSynthetic = synthetic;
+    practiceSource = source;
     stalled = false;
     practiceStartHp = snapshot.curHp;
     steps = 0;

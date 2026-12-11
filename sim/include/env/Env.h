@@ -135,11 +135,14 @@ namespace sts::env {
         bool captureCombatStart = false;
         std::shared_ptr<const GameContext> combatStart;
         bool practice = false;
+        bool practiceSynthetic = false;
+        std::uint8_t practiceSource = 0;      // 0=real snapshot, 1=random, 2=synergy, 3=deck bank
         int practiceStartHp = 0;
         bool loopCut = false;                 // AlphaDefect-style same-turn loop cutoff (default off)
         int stallTurns = 0;                   // AlphaDefect-style cross-turn no-progress loss (0 = off)
         bool stalled = false;                 // set when stallTurns ended the current run/fight
-        bool resetPractice(const GameContext &snapshot, std::uint64_t seed);
+        bool resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic = false,
+                           std::uint8_t source = 0);
 
         void reset(std::uint64_t seed, int ascension, bool finalActAvailable = true,
                    CharacterClass character = CharacterClass::IRONCLAD, const std::vector<CardId> &startCards = {},

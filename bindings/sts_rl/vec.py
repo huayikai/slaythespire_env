@@ -51,6 +51,8 @@ class StsVecEnv:
     - practice_slots: use the last slots for single fights from full-run starts once the pool is populated.
       Requires a single character and recording. Practice reports are tagged with ``"practice": True``.
     - practice_boss_fraction / practice_act_weights: opt into stratified practice sampling.
+    - practice_mix_fraction / practice_synergy_share / practice_bank_share: fixed share of synthetic mixed/synergy/bank decks.
+    - practice_deck_bank: optional external path (.json/.jsonl/.run dir) or pre-parsed list of winning deck templates.
     - practice_boss_damage_coef: partial credit for damage on a lost Boss practice fight.
     - practice_hp_loss_coef: override the per-HP charge on practice fights (0 disables it).
     """
@@ -60,7 +62,9 @@ class StsVecEnv:
                  stats=None, archive=None, copy: bool = True, characters="ironclad", start_share: float = 0.0,
                  start_max: int = 0, thin_share: float = 0.0, practice_slots: int = 0,
                  practice_pool_capacity: int = 128, practice_boss_fraction: Optional[float] = None,
-                 practice_act_weights=(1.0, 1.0, 1.0, 1.0), practice_boss_damage_coef: float = 0.0,
+                 practice_act_weights=(1.0, 1.0, 1.0, 1.0), practice_mix_fraction: float = 0.0,
+                 practice_synergy_share: float = 0.0, practice_bank_share: float = 0.0,
+                 practice_deck_bank=None, practice_boss_damage_coef: float = 0.0,
                  practice_hp_loss_coef: Optional[float] = None, practice_boss_win_bonus: float = 0.0,
                  practice_net_hp_coef: float = 0.0, loop_cut: bool = False, stall_turns: int = 0):
         if not 0 <= ascension <= 20:
@@ -79,6 +83,9 @@ class StsVecEnv:
         self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars),
                                     start_share, start_max, thin_share, loop_cut, stall_turns)
         self.practice_slots = practice_slots
+        self.practice_mix_fraction = practice_mix_fraction
+        self.practice_synergy_share = practice_synergy_share
+        self.practice_bank_share = practice_bank_share
         self.practice_boss_damage_coef = practice_boss_damage_coef
         self.practice_hp_loss_coef = practice_hp_loss_coef
         self.practice_boss_win_bonus = practice_boss_win_bonus
@@ -86,6 +93,9 @@ class StsVecEnv:
         self._practice_monsters = None
         self._practice_start_hp = np.zeros(n, dtype=np.float32)
         self._practice_start_max = np.ones(n, dtype=np.float32)
+        if (not 0 <= practice_mix_fraction <= 1 or not 0 <= practice_synergy_share <= 1
+                or not 0 <= practice_bank_share <= 1 or practice_synergy_share + practice_bank_share > 1.0 + 1e-9):
+            raise ValueError("practice_mix_fraction, synergy_share, bank_share must be in [0, 1] with synergy + bank <= 1")
         if not 0 <= practice_boss_damage_coef <= 1:
             raise ValueError("practice_boss_damage_coef must be in [0, 1]")
         if practice_hp_loss_coef is not None and (not np.isfinite(practice_hp_loss_coef) or practice_hp_loss_coef < 0):
@@ -104,6 +114,22 @@ class StsVecEnv:
                 if not hasattr(self.native, "configure_practice_sampling"):
                     raise RuntimeError("Stratified combat practice requires rebuilding slaythespire_env")
                 self.native.configure_practice_sampling(practice_boss_fraction, practice_act_weights)
+            if practice_deck_bank is not None:
+                if not hasattr(self.native, "set_practice_deck_bank"):
+                    raise RuntimeError("Practice deck bank requires rebuilding slaythespire_env")
+                if isinstance(practice_deck_bank, (str, os.PathLike)):
+                    from .deck_bank import load_deck_bank
+                    char_name = native.CHARACTERS[self.native.character[0]].lower()
+                    templates = load_deck_bank(practice_deck_bank, character=char_name)
+                else:
+                    templates = practice_deck_bank
+                if not templates:
+                    raise ValueError(f"Practice deck bank contained 0 valid decks for {native.CHARACTERS[self.native.character[0]]}")
+                self.native.set_practice_deck_bank(templates)
+            if practice_mix_fraction > 0 or practice_synergy_share > 0 or practice_bank_share > 0:
+                if not hasattr(self.native, "configure_practice_mix"):
+                    raise RuntimeError("Mixed synthetic combat practice requires rebuilding slaythespire_env")
+                self.native.configure_practice_mix(practice_mix_fraction, practice_synergy_share, practice_bank_share)
             if practice_boss_damage_coef:
                 _, rows, width = native.OBS_LAYOUT["monsters"]
                 self._practice_monsters = np.zeros((n, rows, width), dtype=np.float32)
