@@ -290,7 +290,9 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
                 const std::vector<CardId> &startCards, bool startThin) {
     practice = false;
     practiceSynthetic = false;
+    practiceChainSecondBoss = false;
     practiceSource = 0;
+    practiceSeed = 0;
     stalled = false;
     resetCombatGuards();
     combatStart.reset();
@@ -332,7 +334,8 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     afterGameStep();
 }
 
-bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic, std::uint8_t source) {
+bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic, std::uint8_t source,
+                        bool chainSecondBoss) {
     gc = snapshot;
     bc = BattleContext();
     bc.init(gc, gc.info.encounter, &seed);
@@ -340,7 +343,9 @@ bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool sy
     inBattle = true;
     practice = true;
     practiceSynthetic = synthetic;
+    practiceChainSecondBoss = chainSecondBoss;
     practiceSource = source;
+    practiceSeed = seed;
     stalled = false;
     practiceStartHp = snapshot.curHp;
     steps = 0;
@@ -526,9 +531,38 @@ void Env::afterBattleStep() {
     const bool over = bc.outcome != Outcome::UNDECIDED;
     if (practice && over) {
         resetCombatGuards();
+        const bool cleanWin = bc.outcome == Outcome::PLAYER_VICTORY && !bc.smoked && bc.player.curHp > 0;
+        if (cleanWin && practiceChainSecondBoss && gc.ascension >= 20 && gc.act == 3
+            && gc.curRoom == Room::BOSS && gc.info.encounter == gc.boss
+            && gc.secondBoss != MonsterEncounter::INVALID && gc.secondBoss != gc.boss) {
+            gc.regainControlAction = [](GameContext &) {};
+            bc.exitBattle(gc);
+            if (gc.curHp > 0) {
+                ++gc.floorNum;
+                const auto r = Random(gc.seed + gc.floorNum);
+                gc.miscRng = r;
+                gc.shuffleRng = r;
+                gc.cardRandomRng = r;
+                gc.relicsOnEnterRoom(Room::BOSS);
+                gc.enterBattle(gc.secondBoss);
+                const std::uint64_t nextSeed = practiceSeed ^ 0x9e3779b97f4a7c15ULL;
+                bc = BattleContext();
+                bc.init(gc, gc.secondBoss, &nextSeed);
+                practiceChainSecondBoss = false;
+                if (bc.outcome == Outcome::UNDECIDED) {
+                    multiSel.clear();
+                    qualityTurn = -1;
+                    updateCombatGuards();
+                    return;
+                }
+                gc.curHp = std::max<int>(0, bc.player.curHp);
+                gc.outcome = bc.outcome == Outcome::PLAYER_VICTORY && !bc.smoked && gc.curHp > 0
+                    ? GameOutcome::PLAYER_VICTORY : GameOutcome::PLAYER_LOSS;
+                return;
+            }
+        }
         gc.curHp = std::max<int>(0, bc.player.curHp);
-        gc.outcome = bc.outcome == Outcome::PLAYER_VICTORY && !bc.smoked && gc.curHp > 0
-            ? GameOutcome::PLAYER_VICTORY : GameOutcome::PLAYER_LOSS;
+        gc.outcome = cleanWin ? GameOutcome::PLAYER_VICTORY : GameOutcome::PLAYER_LOSS;
         return;
     }
     if (record && over && !episode.floors.empty()) {

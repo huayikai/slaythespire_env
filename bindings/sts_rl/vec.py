@@ -4,7 +4,7 @@ from typing import List, Optional
 import numpy as np
 
 from . import native
-from .rewards import G_HP, G_MAX_HP, G_ROOM, REWARD_OBS_COLS, ROOM_BOSS, RewardConfig, combat_hp_lost
+from .rewards import G_ACT, G_FLOOR, G_HP, G_MAX_HP, G_ROOM, REWARD_OBS_COLS, ROOM_BOSS, RewardConfig, combat_hp_lost
 from .seeds import run_seed
 
 
@@ -64,7 +64,8 @@ class StsVecEnv:
                  practice_pool_capacity: int = 128, practice_boss_fraction: Optional[float] = None,
                  practice_act_weights=(1.0, 1.0, 1.0, 1.0), practice_mix_fraction: float = 0.0,
                  practice_synergy_share: float = 0.0, practice_bank_share: float = 0.0,
-                 practice_deck_bank=None, practice_boss_damage_coef: float = 0.0,
+                 practice_deck_bank=None, practice_boss_chain: bool = False,
+                 practice_boss_damage_coef: float = 0.0,
                  practice_hp_loss_coef: Optional[float] = None, practice_boss_win_bonus: float = 0.0,
                  practice_net_hp_coef: float = 0.0, loop_cut: bool = False, stall_turns: int = 0):
         if not 0 <= ascension <= 20:
@@ -86,6 +87,7 @@ class StsVecEnv:
         self.practice_mix_fraction = practice_mix_fraction
         self.practice_synergy_share = practice_synergy_share
         self.practice_bank_share = practice_bank_share
+        self.practice_boss_chain = bool(practice_boss_chain)
         self.practice_boss_damage_coef = practice_boss_damage_coef
         self.practice_hp_loss_coef = practice_hp_loss_coef
         self.practice_boss_win_bonus = practice_boss_win_bonus
@@ -130,6 +132,10 @@ class StsVecEnv:
                 if not hasattr(self.native, "configure_practice_mix"):
                     raise RuntimeError("Mixed synthetic combat practice requires rebuilding slaythespire_env")
                 self.native.configure_practice_mix(practice_mix_fraction, practice_synergy_share, practice_bank_share)
+            if practice_boss_chain:
+                if not hasattr(self.native, "configure_practice_chain"):
+                    raise RuntimeError("Practice Act-3 double-boss chain requires rebuilding slaythespire_env")
+                self.native.configure_practice_chain(True)
             if practice_boss_damage_coef:
                 _, rows, width = native.OBS_LAYOUT["monsters"]
                 self._practice_monsters = np.zeros((n, rows, width), dtype=np.float32)
@@ -181,6 +187,10 @@ class StsVecEnv:
             else:
                 damage = coef * hp_loss
             reward[practice] = won[practice].astype(np.float32) - (term & ~won)[practice] - damage
+            boss_handoff = (practice & ~term & (before[:, G_ROOM] == ROOM_BOSS)
+                            & (before[:, G_ACT] == 3) & (after[:, G_FLOOR] > before[:, G_FLOOR]))
+            if boss_handoff.any():
+                reward[boss_handoff] += 1.0
             finished_p = practice & term
             if self.practice_net_hp_coef > 0 and finished_p.any():
                 hp_end = np.where(won[finished_p], np.maximum(after[finished_p, G_HP], 0), 0.0)
@@ -205,6 +215,10 @@ class StsVecEnv:
                 reward[lost_boss] += self.practice_boss_damage_coef * boss_damage_fraction(
                     self._practice_monsters[lost_boss], final)
             starts = ended & self.practice_mask()
+            if self.practice_boss_chain and practice is not None:
+                boss_handoff = (practice & ~term & (before[:, G_ROOM] == ROOM_BOSS)
+                                & (before[:, G_ACT] == 3) & (after[:, G_FLOOR] > before[:, G_FLOOR]))
+                starts = starts | boss_handoff
             if starts.any():
                 self._practice_monsters[starts] = v.obs[starts, cols].reshape(-1, rows, width)
         self._ret += reward

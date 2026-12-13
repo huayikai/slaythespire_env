@@ -188,6 +188,7 @@ struct VecEnv {
     double practiceMixFraction = 0.0;
     double practiceSynergyShare = 0.0;
     double practiceBankShare = 0.0;
+    bool practiceBossChain = false;
     std::array<double, 4> practiceActWeights{};
     struct PracticeDeckTemplate {
         std::vector<std::pair<CardId, int>> cards;
@@ -253,6 +254,7 @@ struct VecEnv {
         practiceMixFraction = 0.0;
         practiceSynergyShare = 0.0;
         practiceBankShare = 0.0;
+        practiceBossChain = false;
         for (int i = 0; i < n; ++i) envs[i].captureCombatStart = i < runSlots;
     }
 
@@ -281,6 +283,8 @@ struct VecEnv {
         practiceSynergyShare = synergyShare;
         practiceBankShare = bankShare;
     }
+
+    void configurePracticeChain(bool enabled) { practiceBossChain = enabled; }
 
     static bool isSafeScreenlessRelic(RelicId r) {
         if (r == RelicId::INVALID) return false;
@@ -457,10 +461,12 @@ struct VecEnv {
     }
 
     static MonsterEncounter pickSyntheticEncounter(const GameContext &state, int act, int tier, int asc,
-                                                   std::mt19937_64 &rng) {
+                                                   bool bossChain, std::mt19937_64 &rng) {
         if (tier == 2) {
-            if (act == 3 && asc >= 20 && state.secondBoss != MonsterEncounter::INVALID && (rng() & 1)) {
-                return state.secondBoss;
+            if (act == 3 && asc >= 20 && state.secondBoss != MonsterEncounter::INVALID) {
+                // When chain practice is enabled, start on boss 1 most of the time (75%) to chain into boss 2.
+                const bool startSecond = bossChain ? ((rng() & 3) == 0) : ((rng() & 1) != 0);
+                if (startSecond) return state.secondBoss;
             }
             return state.boss;
         }
@@ -594,8 +600,8 @@ struct VecEnv {
 
         const double hpLow = act == 4 ? 0.60 : 0.55;
         state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(hpLow, 1.0)(rng)));
-        state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, rng));
-        return envs[i].resetPractice(state, rng(), true, 3);
+        state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, practiceBossChain, rng));
+        return envs[i].resetPractice(state, rng(), true, 3, practiceBossChain);
     }
 
     bool startSyntheticCombat(int i, int act, int tier, std::mt19937_64 &rng) {
@@ -649,8 +655,8 @@ struct VecEnv {
 
         const double hpLow = act == 4 ? 0.60 : 0.55;
         state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(hpLow, 1.0)(rng)));
-        state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, rng));
-        return envs[i].resetPractice(state, rng(), true, useSynergy ? 2 : 1);
+        state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, practiceBossChain, rng));
+        return envs[i].resetPractice(state, rng(), true, useSynergy ? 2 : 1, practiceBossChain);
     }
 
     bool startStratifiedPractice(int i, std::mt19937_64 &rng) {
@@ -704,7 +710,7 @@ struct VecEnv {
             }
             snapshot = bucket[std::discrete_distribution<std::size_t>(weights.begin(), weights.end())(rng)];
         }
-        if (!envs[i].resetPractice(*snapshot->state, rng(), false)) return false;
+        if (!envs[i].resetPractice(*snapshot->state, rng(), false, 0, practiceBossChain)) return false;
         if (boss) activePractice[i] = std::move(snapshot);
         return true;
     }
@@ -1152,6 +1158,7 @@ PYBIND11_MODULE(sts_env, m) {
         .def("configure_practice_sampling", &VecEnv::configurePracticeSampling)
         .def("configure_practice_mix", &VecEnv::configurePracticeMix,
              py::arg("mix_fraction"), py::arg("synergy_share"), py::arg("bank_share") = 0.0)
+        .def("configure_practice_chain", &VecEnv::configurePracticeChain)
         .def("set_practice_deck_bank", &VecEnv::setPracticeDeckBank)
         .def_property_readonly("practice_deck_bank_size", &VecEnv::practiceDeckBankSize)
         .def_property_readonly("practice_pool_size", &VecEnv::practicePoolSize)
