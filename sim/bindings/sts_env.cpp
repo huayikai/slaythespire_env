@@ -1177,4 +1177,62 @@ PYBIND11_MODULE(sts_env, m) {
         .def_readonly("n", &VecEnv::n)
         .def("env", [](const VecEnv &v, int i) { return Env(v.envs.at(i)); }, "a copy of slot i")
         .def("episode", [](const VecEnv &v, int i) { return episodeDict(v.envs.at(i)); }, "slot i's run so far");
+
+    m.def("batch_observe", [](const py::list &envList, int threads) {
+        const int n = static_cast<int>(envList.size());
+        std::vector<const Env *> ptrs(n);
+        for (int i = 0; i < n; ++i) ptrs[i] = envList[i].cast<const Env *>();
+        py::array_t<float> obs({n, OBS_SIZE});
+        py::array_t<std::uint8_t> mask({n, N_ACTIONS});
+        py::array_t<float> previews({n, N_ACTIONS, ACTION_PREVIEW_W});
+        auto *obs_p = obs.mutable_data();
+        auto *mask_p = mask.mutable_data();
+        auto *prev_p = previews.mutable_data();
+        const int t = std::max(1, std::min(threads, n));
+        {
+            py::gil_scoped_release nogil;
+#pragma omp parallel for num_threads(t) schedule(dynamic, 16)
+            for (int i = 0; i < n; ++i) {
+                auto *m_row = mask_p + static_cast<std::size_t>(i) * N_ACTIONS;
+                auto *o_row = obs_p + static_cast<std::size_t>(i) * OBS_SIZE;
+                auto *p_row = prev_p + static_cast<std::size_t>(i) * N_ACTIONS * ACTION_PREVIEW_W;
+                ptrs[i]->mask(m_row);
+                ptrs[i]->observe(o_row, m_row);
+                if (ptrs[i]->inBattle) {
+                    ptrs[i]->actionPreviews(p_row, m_row);
+                } else {
+                    std::fill_n(p_row, N_ACTIONS * ACTION_PREVIEW_W, 0.0f);
+                }
+            }
+        }
+        return py::make_tuple(obs, mask, previews);
+    }, py::arg("envs"), py::arg("threads") = 16,
+       "OpenMP-parallel observe + mask + action_previews for a list of Env objects");
+
+    m.def("batch_step", [](const py::list &envList,
+                           const py::array_t<std::int64_t, py::array::c_style | py::array::forcecast> &actions,
+                           int threads) {
+        const int n = static_cast<int>(envList.size());
+        if (actions.ndim() != 1 || actions.shape(0) != n)
+            throw std::invalid_argument("actions length must match envs length");
+        std::vector<Env *> ptrs(n);
+        for (int i = 0; i < n; ++i) ptrs[i] = envList[i].cast<Env *>();
+        const auto *acts_p = actions.data();
+        py::array_t<std::uint8_t> done(shape1(n));
+        py::array_t<std::int32_t> floor(shape1(n));
+        auto *done_p = done.mutable_data();
+        auto *floor_p = floor.mutable_data();
+        const int t = std::max(1, std::min(threads, n));
+        {
+            py::gil_scoped_release nogil;
+#pragma omp parallel for num_threads(t) schedule(dynamic, 16)
+            for (int i = 0; i < n; ++i) {
+                ptrs[i]->step(static_cast<int>(acts_p[i]));
+                done_p[i] = ptrs[i]->done() ? 1 : 0;
+                floor_p[i] = ptrs[i]->gc.floorNum;
+            }
+        }
+        return py::make_tuple(done, floor);
+    }, py::arg("envs"), py::arg("actions"), py::arg("threads") = 16,
+       "OpenMP-parallel step for a list of Env objects, returning (done, floor)");
 }
