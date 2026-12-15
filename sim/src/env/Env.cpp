@@ -334,6 +334,121 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     afterGameStep();
 }
 
+void Env::reseed(std::uint64_t newSeed) {
+    // Determinize all hidden future RNG streams and pre-shuffled pools from newSeed,
+    // keeping all player-visible state (map, current boss, deck, relics, current screen/offers) untouched.
+    gc.seed = newSeed;
+    gc.neowRng = Random(newSeed);
+    gc.treasureRng = Random(newSeed);
+    gc.eventRng = Random(newSeed);
+    gc.relicRng = Random(newSeed);
+    gc.potionRng = Random(newSeed);
+    gc.cardRng = Random(newSeed);
+    gc.cardRandomRng = Random(newSeed);
+    gc.merchantRng = Random(newSeed);
+    gc.monsterRng = Random(newSeed);
+    gc.shuffleRng = Random(newSeed);
+    gc.miscRng = Random(newSeed);
+    gc.aiRng = Random(newSeed);
+    gc.monsterHpRng = Random(newSeed);
+    gc.mathUtilRng = Random(newSeed ^ 0x5EED5EED5EED5EEDULL);
+    gc.collectionsRng = java::Random(newSeed ^ 0x0C011EC7105ULL);
+
+    // Shuffle remaining unseen relic pools (preserving exact remaining set).
+    java::Collections::shuffle(gc.commonRelicPool.begin(), gc.commonRelicPool.end(),
+                               java::Random(gc.relicRng.nextLong()));
+    java::Collections::shuffle(gc.uncommonRelicPool.begin(), gc.uncommonRelicPool.end(),
+                               java::Random(gc.relicRng.nextLong()));
+    java::Collections::shuffle(gc.rareRelicPool.begin(), gc.rareRelicPool.end(),
+                               java::Random(gc.relicRng.nextLong()));
+    java::Collections::shuffle(gc.shopRelicPool.begin(), gc.shopRelicPool.end(),
+                               java::Random(gc.relicRng.nextLong()));
+    java::Collections::shuffle(gc.bossRelicPool.begin(), gc.bossRelicPool.end(),
+                               java::Random(gc.relicRng.nextLong()));
+
+    // Regenerate unconsumed upcoming monster / elite encounter lists for Acts 1-3,
+    // preserving already-fought prefixes so no-repeat rules remain intact and keeping visible gc.boss unchanged.
+    if (gc.act >= 1 && gc.act <= 3) {
+        const int actIdx = gc.act - 1;
+        const int weakLimit = (gc.act == 1) ? 3 : 2;
+        const int mOff = std::clamp(gc.monsterListOffset, 0, gc.monsterList.size());
+        while (gc.monsterList.size() > mOff) gc.monsterList.pop_back();
+        if (mOff < weakLimit) {
+            gc.populateMonsterList(
+                MonsterEncounterPool::weakEnemies[actIdx],
+                MonsterEncounterPool::weakWeights[actIdx],
+                MonsterEncounterPool::weakCount[actIdx],
+                weakLimit - mOff);
+        }
+        if (mOff <= weakLimit) {
+            gc.populateFirstStrongEnemy(
+                MonsterEncounterPool::strongEnemies[actIdx],
+                MonsterEncounterPool::strongWeights[actIdx],
+                MonsterEncounterPool::strongCount[actIdx]);
+            gc.populateMonsterList(
+                MonsterEncounterPool::strongEnemies[actIdx],
+                MonsterEncounterPool::strongWeights[actIdx],
+                MonsterEncounterPool::strongCount[actIdx],
+                12);
+        } else {
+            const int target = weakLimit + 1 + 12;
+            const int need = std::max(0, target - mOff);
+            if (need > 0) {
+                gc.populateMonsterList(
+                    MonsterEncounterPool::strongEnemies[actIdx],
+                    MonsterEncounterPool::strongWeights[actIdx],
+                    MonsterEncounterPool::strongCount[actIdx],
+                    need);
+            }
+        }
+
+        const int eOff = std::clamp(gc.eliteMonsterListOffset, 0, gc.eliteMonsterList.size());
+        while (gc.eliteMonsterList.size() > eOff) gc.eliteMonsterList.pop_back();
+        while (gc.eliteMonsterList.size() < 10) {
+            const float roll = gc.monsterRng.random();
+            const int eIdx = roll < (1.0f / 3.0f) ? 0 : (roll < (2.0f / 3.0f) ? 1 : 2);
+            const auto toAdd = MonsterEncounterPool::elites[actIdx][eIdx];
+            if (gc.eliteMonsterList.empty() || toAdd != gc.eliteMonsterList.back()) {
+                gc.eliteMonsterList.push_back(toAdd);
+            }
+        }
+
+        // Act 3 A20 secondBoss is hidden until the first boss is defeated (floor 50 -> 51).
+        if (gc.act == 3 && gc.ascension >= 20 && gc.floorNum < 51) {
+            static constexpr MonsterEncounter act3Bosses[3] = {
+                MonsterEncounter::AWAKENED_ONE,
+                MonsterEncounter::TIME_EATER,
+                MonsterEncounter::DONU_AND_DECA,
+            };
+            MonsterEncounter others[2];
+            int k = 0;
+            for (auto b : act3Bosses) {
+                if (b != gc.boss && k < 2) others[k++] = b;
+            }
+            if (k == 2) {
+                gc.secondBoss = others[gc.monsterRng.randomBoolean() ? 1 : 0];
+            }
+        }
+    }
+
+    // If called mid-combat, also determinize combat RNG streams and hidden draw pile order.
+    if (inBattle) {
+        bc.seed = newSeed;
+        bc.aiRng = Random(newSeed);
+        bc.cardRandomRng = Random(newSeed);
+        bc.miscRng = Random(newSeed);
+        bc.monsterHpRng = Random(newSeed);
+        bc.potionRng = Random(newSeed);
+        bc.shuffleRng = Random(newSeed);
+        bc.cardRng = Random(newSeed);
+        bc.collectionsRng = java::Random(newSeed ^ 0x0C011EC7105ULL);
+        if (!gc.hasRelic(RelicId::FROZEN_EYE) && bc.cards.drawPile.size() > 1) {
+            java::Collections::shuffle(bc.cards.drawPile.begin(), bc.cards.drawPile.end(),
+                                       java::Random(bc.shuffleRng.nextLong()));
+        }
+    }
+}
+
 bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic, std::uint8_t source,
                         bool chainSecondBoss) {
     gc = snapshot;

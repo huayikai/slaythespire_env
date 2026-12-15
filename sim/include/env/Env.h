@@ -149,6 +149,7 @@ namespace sts::env {
         void reset(std::uint64_t seed, int ascension, bool finalActAvailable = true,
                    CharacterClass character = CharacterClass::IRONCLAD, const std::vector<CardId> &startCards = {},
                    bool startThin = false);
+        void reseed(std::uint64_t seed);
         // Training option, not game behaviour: for a share of runs, one rare and two uncommons of the class, then up to
         // maxCards in all with cards of any of the three rarities, each card equally likely. A function of the seed alone; it
         // uses none of the game's RNG streams.

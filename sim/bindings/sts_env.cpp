@@ -1128,6 +1128,8 @@ PYBIND11_MODULE(sts_env, m) {
             return out;
         })
         .def("clone", [](const Env &e) { return Env(e); })
+        .def("reseed", &Env::reseed, py::arg("seed"),
+             "Determinize all hidden future RNG streams, encounter queues, relic pools, and draw pile from seed")
         .def("episode", &episodeDict, "the run so far: episode log + current state")
         .def_readwrite("record", &Env::record)
         .def_readwrite("loop_cut", &Env::loopCut)
