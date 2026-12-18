@@ -140,6 +140,11 @@ namespace sts::env {
         std::uint8_t practiceSource = 0;      // 0=real snapshot, 1=random, 2=synergy, 3=deck bank
         std::uint64_t practiceSeed = 0;
         int practiceStartHp = 0;
+        bool practiceAct4Chain = false;       // started on Act 4 Shield & Spear with boss-chain enabled
+        bool practiceAct4ReachedHeart = false;
+        int practiceShieldHpLoss = 0;
+        int practiceHeartEntryHp = 0;
+        int practiceHeartEntryPotions = 0;
         bool loopCut = false;                 // AlphaDefect-style same-turn loop cutoff (default off)
         int stallTurns = 0;                   // AlphaDefect-style cross-turn no-progress loss (0 = off)
         bool stalled = false;                 // set when stallTurns ended the current run/fight

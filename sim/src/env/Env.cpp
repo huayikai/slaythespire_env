@@ -293,6 +293,11 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     practiceChainSecondBoss = false;
     practiceSource = 0;
     practiceSeed = 0;
+    practiceAct4Chain = false;
+    practiceAct4ReachedHeart = false;
+    practiceShieldHpLoss = 0;
+    practiceHeartEntryHp = 0;
+    practiceHeartEntryPotions = 0;
     stalled = false;
     resetCombatGuards();
     combatStart.reset();
@@ -463,6 +468,12 @@ bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool sy
     practiceSeed = seed;
     stalled = false;
     practiceStartHp = snapshot.curHp;
+    practiceAct4Chain = chainSecondBoss && gc.act == 4 && gc.curRoom == Room::ELITE
+                        && gc.info.encounter == MonsterEncounter::SHIELD_AND_SPEAR;
+    practiceAct4ReachedHeart = false;
+    practiceShieldHpLoss = 0;
+    practiceHeartEntryHp = (gc.act == 4 && gc.curRoom == Room::BOSS) ? gc.curHp : 0;
+    practiceHeartEntryPotions = (gc.act == 4 && gc.curRoom == Room::BOSS) ? gc.potionCount : 0;
     steps = 0;
     multiSel.clear();
     qualityTurn = -1;
@@ -663,6 +674,12 @@ void Env::afterBattleStep() {
             gc.regainControlAction = [](GameContext &) {};
             bc.exitBattle(gc);
             if (gc.curHp > 0) {
+                if (practiceAct4Chain) {
+                    practiceAct4ReachedHeart = true;
+                    practiceShieldHpLoss = std::max(0, practiceStartHp - gc.curHp);
+                    practiceHeartEntryHp = gc.curHp;
+                    practiceHeartEntryPotions = gc.potionCount;
+                }
                 gc.curRoom = Room::BOSS;
                 if (gc.act == 4) gc.boss = chainEnc;
                 ++gc.floorNum;
@@ -689,6 +706,9 @@ void Env::afterBattleStep() {
             }
         }
         gc.curHp = std::max<int>(0, bc.player.curHp);
+        if (practiceAct4Chain && !practiceAct4ReachedHeart) {
+            practiceShieldHpLoss = std::max(0, practiceStartHp - gc.curHp);
+        }
         gc.outcome = cleanWin ? GameOutcome::PLAYER_VICTORY : GameOutcome::PLAYER_LOSS;
         return;
     }

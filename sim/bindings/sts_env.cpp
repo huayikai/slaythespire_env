@@ -957,6 +957,11 @@ struct VecEnv {
                     d["floor"] = e.gc.floorNum;
                     d["room"] = roomStrings[static_cast<int>(e.gc.curRoom)];
                     d["hp_lost"] = e.practiceStartHp - std::max<int>(0, e.bc.player.curHp);
+                    d["act4_chain"] = e.practiceAct4Chain;
+                    d["act4_reached_heart"] = e.practiceAct4ReachedHeart;
+                    d["shield_hp_loss"] = e.practiceShieldHpLoss;
+                    d["heart_entry_hp"] = e.practiceHeartEntryHp;
+                    d["heart_entry_potions"] = e.practiceHeartEntryPotions;
                 } else {
                     d = episodeDict(e);
                 }
