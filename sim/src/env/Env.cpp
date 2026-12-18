@@ -647,22 +647,34 @@ void Env::afterBattleStep() {
     if (practice && over) {
         resetCombatGuards();
         const bool cleanWin = bc.outcome == Outcome::PLAYER_VICTORY && !bc.smoked && bc.player.curHp > 0;
-        if (cleanWin && practiceChainSecondBoss && gc.ascension >= 20 && gc.act == 3
-            && gc.curRoom == Room::BOSS && gc.info.encounter == gc.boss
-            && gc.secondBoss != MonsterEncounter::INVALID && gc.secondBoss != gc.boss) {
+        MonsterEncounter chainEnc = MonsterEncounter::INVALID;
+        if (cleanWin && practiceChainSecondBoss) {
+            if (gc.ascension >= 20 && gc.act == 3 && gc.curRoom == Room::BOSS
+                && gc.info.encounter == gc.boss && gc.secondBoss != MonsterEncounter::INVALID
+                && gc.secondBoss != gc.boss) {
+                chainEnc = gc.secondBoss;
+            } else if (gc.act == 4 && gc.curRoom == Room::ELITE
+                       && gc.info.encounter == MonsterEncounter::SHIELD_AND_SPEAR) {
+                // Chain Act 4 Shield & Spear straight into The Heart with remaining HP and potions.
+                chainEnc = MonsterEncounter::THE_HEART;
+            }
+        }
+        if (chainEnc != MonsterEncounter::INVALID) {
             gc.regainControlAction = [](GameContext &) {};
             bc.exitBattle(gc);
             if (gc.curHp > 0) {
+                gc.curRoom = Room::BOSS;
+                if (gc.act == 4) gc.boss = chainEnc;
                 ++gc.floorNum;
                 const auto r = Random(gc.seed + gc.floorNum);
                 gc.miscRng = r;
                 gc.shuffleRng = r;
                 gc.cardRandomRng = r;
                 gc.relicsOnEnterRoom(Room::BOSS);
-                gc.enterBattle(gc.secondBoss);
+                gc.enterBattle(chainEnc);
                 const std::uint64_t nextSeed = practiceSeed ^ 0x9e3779b97f4a7c15ULL;
                 bc = BattleContext();
-                bc.init(gc, gc.secondBoss, &nextSeed);
+                bc.init(gc, chainEnc, &nextSeed);
                 practiceChainSecondBoss = false;
                 if (bc.outcome == Outcome::UNDECIDED) {
                     multiSel.clear();

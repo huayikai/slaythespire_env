@@ -4,7 +4,8 @@ from typing import List, Optional
 import numpy as np
 
 from . import native
-from .rewards import G_ACT, G_FLOOR, G_HP, G_MAX_HP, G_ROOM, REWARD_OBS_COLS, ROOM_BOSS, RewardConfig, combat_hp_lost
+from .rewards import (G_ACT, G_FLOOR, G_HP, G_MAX_HP, G_ROOM, REWARD_OBS_COLS, ROOM_BOSS, ROOM_ELITE,
+                      RewardConfig, combat_hp_lost)
 from .seeds import run_seed
 
 
@@ -174,6 +175,16 @@ class StsVecEnv:
         if ended.any():
             after[ended] = v.final_obs[ended, :REWARD_OBS_COLS]
         reward = self.reward_config.compute(before, after, won, term & ~won, actions)
+        if self.practice_slots:
+            chain_handoff = (
+                practice & ~term & (after[:, G_FLOOR] > before[:, G_FLOOR])
+                & (
+                    ((before[:, G_ACT] == 3) & (before[:, G_ROOM] == ROOM_BOSS))
+                    | ((before[:, G_ACT] == 4) & (before[:, G_ROOM] == ROOM_ELITE))
+                )
+            )
+        else:
+            chain_handoff = None
         if practice is not None and practice.any():
             b, a = before[practice], after[practice]
             hp_loss = combat_hp_lost(b, a[:, G_HP])
@@ -187,10 +198,8 @@ class StsVecEnv:
             else:
                 damage = coef * hp_loss
             reward[practice] = won[practice].astype(np.float32) - (term & ~won)[practice] - damage
-            boss_handoff = (practice & ~term & (before[:, G_ROOM] == ROOM_BOSS)
-                            & (before[:, G_ACT] == 3) & (after[:, G_FLOOR] > before[:, G_FLOOR]))
-            if boss_handoff.any():
-                reward[boss_handoff] += 1.0
+            if chain_handoff.any():
+                reward[chain_handoff] += 1.0
             finished_p = practice & term
             if self.practice_net_hp_coef > 0 and finished_p.any():
                 hp_end = np.where(won[finished_p], np.maximum(after[finished_p, G_HP], 0), 0.0)
@@ -215,10 +224,8 @@ class StsVecEnv:
                 reward[lost_boss] += self.practice_boss_damage_coef * boss_damage_fraction(
                     self._practice_monsters[lost_boss], final)
             starts = ended & self.practice_mask()
-            if self.practice_boss_chain and practice is not None:
-                boss_handoff = (practice & ~term & (before[:, G_ROOM] == ROOM_BOSS)
-                                & (before[:, G_ACT] == 3) & (after[:, G_FLOOR] > before[:, G_FLOOR]))
-                starts = starts | boss_handoff
+            if self.practice_boss_chain and chain_handoff is not None:
+                starts = starts | chain_handoff
             if starts.any():
                 self._practice_monsters[starts] = v.obs[starts, cols].reshape(-1, rows, width)
         self._ret += reward
