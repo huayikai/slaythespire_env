@@ -286,12 +286,94 @@ std::vector<CardId> Env::randomStartCards(std::uint64_t seed, CharacterClass cha
     return out;
 }
 
+Env::StartCurriculumSample Env::sampleStartCurriculum(std::uint64_t seed, CharacterClass character,
+                                                      double startShare, int startMax,
+                                                      double thinShare, double synergyStartShare) {
+    StartCurriculumSample out;
+    if (startShare <= 0.0 && thinShare <= 0.0 && synergyStartShare <= 0.0) return out;
+    std::mt19937_64 rng(seed ^ START_SALT);
+    const double u = startDraw(rng);
+    if (startShare > 0.0 && startMax > 0 && u < startShare) {
+        out.cards = randomStartCards(seed, character, startShare, startMax);
+        out.kind = out.cards.empty() ? 0 : 1;
+        return out;
+    }
+    if (thinShare > 0.0 && u >= startShare && u < startShare + thinShare) {
+        out.thin = true;
+        out.kind = 2;
+        return out;
+    }
+    if (synergyStartShare > 0.0 && u >= startShare + thinShare && u < startShare + thinShare + synergyStartShare) {
+        const bool isPair = startDraw(rng) < 0.60;
+        out.kind = isPair ? 4 : 3;
+        if (character == CharacterClass::IRONCLAD) {
+            if (isPair) {
+                static constexpr std::array<std::array<CardId, 2>, 10> kPairs = {{
+                    {CardId::CORRUPTION, CardId::FEEL_NO_PAIN},
+                    {CardId::CORRUPTION, CardId::DARK_EMBRACE},
+                    {CardId::DARK_EMBRACE, CardId::BURNING_PACT},
+                    {CardId::DARK_EMBRACE, CardId::TRUE_GRIT},
+                    {CardId::FEEL_NO_PAIN, CardId::SECOND_WIND},
+                    {CardId::POWER_THROUGH, CardId::EVOLVE},
+                    {CardId::POWER_THROUGH, CardId::SECOND_WIND},
+                    {CardId::EVOLVE, CardId::RECKLESS_CHARGE},
+                    {CardId::BARRICADE, CardId::ENTRENCH},
+                    {CardId::BARRICADE, CardId::BODY_SLAM},
+                }};
+                const auto &pair = kPairs[rng() % kPairs.size()];
+                out.cards.assign(pair.begin(), pair.end());
+            } else {
+                static constexpr std::array<CardId, 7> kSingles = {
+                    CardId::DARK_EMBRACE,
+                    CardId::FEEL_NO_PAIN,
+                    CardId::CORRUPTION,
+                    CardId::EVOLVE,
+                    CardId::BURNING_PACT,
+                    CardId::SECOND_WIND,
+                    CardId::BARRICADE,
+                };
+                out.cards.push_back(kSingles[rng() % kSingles.size()]);
+            }
+        } else if (character == CharacterClass::SILENT) {
+            static constexpr std::array<std::array<CardId, 2>, 3> kPairs = {{
+                {CardId::ACROBATICS, CardId::REFLEX},
+                {CardId::CALCULATED_GAMBLE, CardId::TACTICIAN},
+                {CardId::NOXIOUS_FUMES, CardId::CATALYST},
+            }};
+            const auto &pair = kPairs[rng() % kPairs.size()];
+            if (isPair) out.cards.assign(pair.begin(), pair.end());
+            else out.cards.push_back(pair[0]);
+        } else if (character == CharacterClass::DEFECT) {
+            static constexpr std::array<std::array<CardId, 2>, 3> kPairs = {{
+                {CardId::DEFRAGMENT, CardId::GLACIER},
+                {CardId::BIASED_COGNITION, CardId::CORE_SURGE},
+                {CardId::ECHO_FORM, CardId::SELF_REPAIR},
+            }};
+            const auto &pair = kPairs[rng() % kPairs.size()];
+            if (isPair) out.cards.assign(pair.begin(), pair.end());
+            else out.cards.push_back(pair[0]);
+        } else {
+            static constexpr std::array<std::array<CardId, 2>, 3> kPairs = {{
+                {CardId::RUSHDOWN, CardId::INNER_PEACE},
+                {CardId::MENTAL_FORTRESS, CardId::TANTRUM},
+                {CardId::TALK_TO_THE_HAND, CardId::FLURRY_OF_BLOWS},
+            }};
+            const auto &pair = kPairs[rng() % kPairs.size()];
+            if (isPair) out.cards.assign(pair.begin(), pair.end());
+            else out.cards.push_back(pair[0]);
+        }
+        return out;
+    }
+    return out;
+}
+
 void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, CharacterClass character,
-                const std::vector<CardId> &startCards, bool startThin) {
+                const std::vector<CardId> &startCards, bool startThin, std::uint8_t startCurriculum) {
     practice = false;
     practiceSynthetic = false;
     practiceChainSecondBoss = false;
     practiceSource = 0;
+    practiceSynergyGroup = -1;
     practiceSeed = 0;
     practiceAct4Chain = false;
     practiceAct4ReachedHeart = false;
@@ -330,6 +412,7 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     episode.character = character;
     episode.startCards = startCards;
     episode.startThin = startThin;
+    episode.startCurriculum = startCurriculum;
     lastDeck = gc.deck.cards;
     lastRelics.clear();
     for (const auto &r : gc.relics.relics) lastRelics.push_back(r.id);
@@ -455,7 +538,7 @@ void Env::reseed(std::uint64_t newSeed) {
 }
 
 bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic, std::uint8_t source,
-                        bool chainSecondBoss) {
+                        bool chainSecondBoss, std::int8_t synergyGroup) {
     gc = snapshot;
     bc = BattleContext();
     bc.init(gc, gc.info.encounter, &seed);
@@ -465,6 +548,7 @@ bool Env::resetPractice(const GameContext &snapshot, std::uint64_t seed, bool sy
     practiceSynthetic = synthetic;
     practiceChainSecondBoss = chainSecondBoss;
     practiceSource = source;
+    practiceSynergyGroup = synergyGroup;
     practiceSeed = seed;
     stalled = false;
     practiceStartHp = snapshot.curHp;

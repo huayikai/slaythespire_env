@@ -47,6 +47,8 @@ class StsVecEnv:
       random uncommons of the class in the deck, plus random class cards up to start_max in all (``start_cards`` in the run; the archive does not keep such runs).
     - thin_share: training option, not the real game. A further share of runs starts with two Strikes and two Defends
       removed (``start_thin`` in the run; the archive does not keep them either).
+    - synergy_start_share: training option, not the real game. A further share of runs starts with a curated
+      archetype synergy pair (60%) or single core seed (40%) (``start_curriculum`` in the run).
     - characters: "ironclad" (default), one name for every slot, or a list of n names (any mix). A slot
       keeps its character across its resets; ``self.characters`` / the observation's class block say which.
     - practice_slots: use the last slots for single fights from full-run starts once the pool is populated.
@@ -61,7 +63,7 @@ class StsVecEnv:
     def __init__(self, n: int = 64, ascension: int = 0, threads: Optional[int] = None, max_steps: int = 0,
                  reward: Optional[RewardConfig] = None, final_act: bool = True, record: bool = True,
                  stats=None, archive=None, copy: bool = True, characters="ironclad", start_share: float = 0.0,
-                 start_max: int = 0, thin_share: float = 0.0, practice_slots: int = 0,
+                 start_max: int = 0, thin_share: float = 0.0, synergy_start_share: float = 0.0, practice_slots: int = 0,
                  practice_pool_capacity: int = 128, practice_boss_fraction: Optional[float] = None,
                  practice_act_weights=(1.0, 1.0, 1.0, 1.0), practice_mix_fraction: float = 0.0,
                  practice_synergy_share: float = 0.0, practice_bank_share: float = 0.0,
@@ -82,8 +84,19 @@ class StsVecEnv:
         chars = [characters] * n if isinstance(characters, (str, int, np.integer)) else list(characters)
         if len(chars) != n:
             raise ValueError("characters: one name, or one per env")
-        self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars),
-                                    start_share, start_max, thin_share, loop_cut, stall_turns)
+        if (not 0 <= start_share <= 1 or not 0 <= thin_share <= 1 or not 0 <= synergy_start_share <= 1
+                or start_share + thin_share + synergy_start_share > 1.0 + 1e-9):
+            raise ValueError("start_share, thin_share, synergy_start_share must be in [0, 1] with sum <= 1")
+        if synergy_start_share > 0.0:
+            try:
+                self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars),
+                                            start_share, start_max, thin_share, loop_cut, stall_turns,
+                                            synergy_start_share)
+            except TypeError as exc:
+                raise RuntimeError("synergy_start_share > 0 requires rebuilding the updated slaythespire_env") from exc
+        else:
+            self.native = native.VecEnv(n, ascension, self.threads, max_steps, final_act, record, list(chars),
+                                        start_share, start_max, thin_share, loop_cut, stall_turns)
         self.practice_slots = practice_slots
         self.practice_mix_fraction = practice_mix_fraction
         self.practice_synergy_share = practice_synergy_share

@@ -103,6 +103,7 @@ namespace sts::env {
         bool truncated = false;              // set by the caller (VecEnv max_steps)
         std::vector<CardId> startCards;      // training option: cards added to the deck at reset (empty: the real game)
         bool startThin = false;              // training option: two Strikes and two Defends removed at reset
+        std::uint8_t startCurriculum = 0;    // 0=standard, 1=random_start, 2=thin, 3=synergy_single, 4=synergy_pair
 
         // Play quality counters (diagnostics only, never observed; estimates, see docs/env.md)
         int endTurns = 0;            // END_TURN actions
@@ -138,6 +139,7 @@ namespace sts::env {
         bool practiceSynthetic = false;
         bool practiceChainSecondBoss = false;
         std::uint8_t practiceSource = 0;      // 0=real snapshot, 1=random, 2=synergy, 3=deck bank
+        std::int8_t practiceSynergyGroup = -1; // -1=none, 0=exhaust, 1=evolve, 2=barricade, 3=strength
         std::uint64_t practiceSeed = 0;
         int practiceStartHp = 0;
         bool practiceAct4Chain = false;       // started on Act 4 Shield & Spear with boss-chain enabled
@@ -149,18 +151,28 @@ namespace sts::env {
         int stallTurns = 0;                   // AlphaDefect-style cross-turn no-progress loss (0 = off)
         bool stalled = false;                 // set when stallTurns ended the current run/fight
         bool resetPractice(const GameContext &snapshot, std::uint64_t seed, bool synthetic = false,
-                           std::uint8_t source = 0, bool chainSecondBoss = false);
+                           std::uint8_t source = 0, bool chainSecondBoss = false, std::int8_t synergyGroup = -1);
+
+        struct StartCurriculumSample {
+            std::vector<CardId> cards;
+            bool thin = false;
+            std::uint8_t kind = 0;  // 0=standard, 1=random_start, 2=thin, 3=synergy_single, 4=synergy_pair
+        };
 
         void reset(std::uint64_t seed, int ascension, bool finalActAvailable = true,
                    CharacterClass character = CharacterClass::IRONCLAD, const std::vector<CardId> &startCards = {},
-                   bool startThin = false);
+                   bool startThin = false, std::uint8_t startCurriculum = 0);
         void reseed(std::uint64_t seed);
         // Training option, not game behaviour: for a share of runs, one rare and two uncommons of the class, then up to
         // maxCards in all with cards of any of the three rarities, each card equally likely. A function of the seed alone; it
         // uses none of the game's RNG streams.
         // A further thinShare of runs start thin: true from randomStartThin, with no extra cards.
+        // A further synergyStartShare of runs start with a curated synergy pair (60%) or single core seed (40%).
         static std::vector<CardId> randomStartCards(std::uint64_t seed, CharacterClass character, double share, int maxCards);
         static bool randomStartThin(std::uint64_t seed, double share, double thinShare);
+        static StartCurriculumSample sampleStartCurriculum(std::uint64_t seed, CharacterClass character,
+                                                           double startShare, int startMax,
+                                                           double thinShare, double synergyStartShare);
         [[nodiscard]] bool done() const { return gc.outcome != GameOutcome::UNDECIDED; }
         [[nodiscard]] bool won() const { return gc.outcome == GameOutcome::PLAYER_VICTORY; }
 

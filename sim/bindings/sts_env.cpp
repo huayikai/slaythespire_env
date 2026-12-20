@@ -81,6 +81,11 @@ py::dict episodeDict(const Env &e) {
         o["start_cards"] = start;
     }
     if (ep.startThin) o["start_thin"] = true;
+    static constexpr const char *const kCurrNames[] = {
+        "standard", "random", "thin", "synergy_single", "synergy_pair"
+    };
+    o["start_curriculum"] = ep.startCurriculum;
+    o["start_curriculum_name"] = kCurrNames[ep.startCurriculum < 5 ? ep.startCurriculum : 0];
     o["won"] = e.won();
     o["lost"] = gc.outcome == GameOutcome::PLAYER_LOSS;
     o["truncated"] = ep.truncated;
@@ -161,6 +166,7 @@ struct VecEnv {
     double startShare;   // Env::randomStartCards: share of runs with extra cards, and at most how many
     int startMax;
     double thinShare;    // Env::randomStartThin: a further share of runs that start thin
+    double synergyStartShare;  // Env::sampleStartCurriculum: curated synergy pair/single starts
     std::vector<CharacterClass> chars;   // per slot, kept across that slot's resets
     std::vector<Env> envs;
     std::vector<std::uint64_t> nextSeed;
@@ -212,13 +218,19 @@ struct VecEnv {
 
     // characters: None (all Ironclad), one character for every slot, or a list of n (any mix).
     VecEnv(int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &characters,
-           double startShare, int startMax, double thinShare, bool loopCut = false, int stallTurns = 0)
+           double startShare, int startMax, double thinShare, bool loopCut = false, int stallTurns = 0,
+           double synergyStartShare = 0.0)
         : n(n), asc(asc), threads(threads), maxSteps(maxSteps), finalAct(finalAct), record(record),
-          startShare(startShare), startMax(startMax), thinShare(thinShare),
+          startShare(startShare), startMax(startMax), thinShare(thinShare), synergyStartShare(synergyStartShare),
           chars(n, CharacterClass::IRONCLAD), envs(n), nextSeed(n), finished(n), obs({n, OBS_SIZE}),
           finalObs({n, OBS_SIZE}), mask({n, N_ACTIONS}), terminated(shape1(n)), truncated(shape1(n)), won(shape1(n)),
           floor(shape1(n)), seed(shape1(n)), character(shape1(n)), practice(shape1(n)), runSlots(n),
           criticMoveCache(n) {
+        if (!std::isfinite(startShare) || !std::isfinite(thinShare) || !std::isfinite(synergyStartShare) ||
+            startShare < 0.0 || thinShare < 0.0 || synergyStartShare < 0.0 ||
+            startShare + thinShare + synergyStartShare > 1.0 + 1e-9) {
+            throw std::invalid_argument("start_share, thin_share, synergy_start_share must be >= 0 with sum <= 1");
+        }
         if (py::isinstance<py::list>(characters) || py::isinstance<py::tuple>(characters)) {
             const auto seq = characters.cast<py::sequence>();
             if (static_cast<int>(seq.size()) != n) throw std::invalid_argument("need one character per env");
@@ -366,30 +378,68 @@ struct VecEnv {
         }
     }
 
-    static int addSynergyPack(GameContext &state, CharacterClass cc, int act, std::mt19937_64 &rng) {
+    // Returns {cardsAdded, synergyGroup} where Ironclad groups are:
+    //   0 = exhaust (40%), 1 = evolve (25%), 2 = barricade (25%), 3 = strength (10%).
+    static std::pair<int, int> addSynergyPack(GameContext &state, CharacterClass cc, int act, std::mt19937_64 &rng) {
         const int target = act <= 1 ? 2 : (act == 2 ? 3 : 4);
+        std::vector<CardId> guaranteed;
         std::vector<CardId> core;
         std::vector<CardId> support;
+        int group = -1;
         if (cc == CharacterClass::IRONCLAD) {
-            switch (rng() % 4) {
-                case 0:  // Exhaust block/draw engine
-                    core = {CardId::CORRUPTION, CardId::FEEL_NO_PAIN, CardId::DARK_EMBRACE,
-                            CardId::BURNING_PACT, CardId::TRUE_GRIT, CardId::SECOND_WIND};
-                    support = {CardId::SHRUG_IT_OFF, CardId::POWER_THROUGH, CardId::IMPERVIOUS, CardId::FLAME_BARRIER};
-                    break;
-                case 1:  // Barricade / block scaling
-                    core = {CardId::BARRICADE, CardId::ENTRENCH, CardId::BODY_SLAM,
-                            CardId::IMPERVIOUS, CardId::SHRUG_IT_OFF, CardId::FLAME_BARRIER, CardId::POWER_THROUGH};
-                    break;
-                case 2:  // Mitigation / weak / draw control
-                    core = {CardId::DISARM, CardId::SHOCKWAVE, CardId::FLAME_BARRIER,
-                            CardId::METALLICIZE, CardId::GHOSTLY_ARMOR, CardId::BATTLE_TRANCE, CardId::SHRUG_IT_OFF};
-                    break;
-                default:  // Strength + sustain
-                    core = {CardId::INFLAME, CardId::SPOT_WEAKNESS, CardId::DEMON_FORM,
-                            CardId::LIMIT_BREAK, CardId::REAPER, CardId::FEED, CardId::OFFERING};
-                    support = {CardId::SHRUG_IT_OFF, CardId::BATTLE_TRANCE, CardId::FLAME_BARRIER};
-                    break;
+            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+            if (u < 0.40) {
+                group = 0;  // Exhaust / Draw engine (40%)
+                static constexpr std::array<std::array<CardId, 2>, 5> kPairs = {{
+                    {CardId::CORRUPTION, CardId::FEEL_NO_PAIN},
+                    {CardId::CORRUPTION, CardId::DARK_EMBRACE},
+                    {CardId::DARK_EMBRACE, CardId::BURNING_PACT},
+                    {CardId::DARK_EMBRACE, CardId::TRUE_GRIT},
+                    {CardId::FEEL_NO_PAIN, CardId::SECOND_WIND},
+                }};
+                const auto &pair = kPairs[rng() % kPairs.size()];
+                guaranteed.assign(pair.begin(), pair.end());
+                core = {CardId::CORRUPTION, CardId::FEEL_NO_PAIN, CardId::DARK_EMBRACE,
+                        CardId::BURNING_PACT, CardId::TRUE_GRIT, CardId::SECOND_WIND};
+                support = {CardId::SHRUG_IT_OFF, CardId::POWER_THROUGH, CardId::IMPERVIOUS, CardId::FLAME_BARRIER};
+            } else if (u < 0.65) {
+                group = 1;  // Evolve / Status engine (25%)
+                static constexpr std::array<std::array<CardId, 2>, 4> kPairs = {{
+                    {CardId::EVOLVE, CardId::POWER_THROUGH},
+                    {CardId::EVOLVE, CardId::RECKLESS_CHARGE},
+                    {CardId::EVOLVE, CardId::WILD_STRIKE},
+                    {CardId::POWER_THROUGH, CardId::SECOND_WIND},
+                }};
+                const auto &pair = kPairs[rng() % kPairs.size()];
+                guaranteed.assign(pair.begin(), pair.end());
+                core = {CardId::EVOLVE, CardId::POWER_THROUGH, CardId::SECOND_WIND,
+                        CardId::RECKLESS_CHARGE, CardId::WILD_STRIKE, CardId::FIRE_BREATHING, CardId::IMMOLATE};
+                support = {CardId::FEEL_NO_PAIN, CardId::DARK_EMBRACE, CardId::TRUE_GRIT,
+                           CardId::BURNING_PACT, CardId::SHRUG_IT_OFF};
+            } else if (u < 0.90) {
+                group = 2;  // Barricade / Block scaling (25%)
+                static constexpr std::array<std::array<CardId, 2>, 3> kPairs = {{
+                    {CardId::BARRICADE, CardId::ENTRENCH},
+                    {CardId::BARRICADE, CardId::BODY_SLAM},
+                    {CardId::BARRICADE, CardId::IMPERVIOUS},
+                }};
+                const auto &pair = kPairs[rng() % kPairs.size()];
+                guaranteed.assign(pair.begin(), pair.end());
+                core = {CardId::ENTRENCH, CardId::BODY_SLAM, CardId::IMPERVIOUS,
+                        CardId::SHRUG_IT_OFF, CardId::FLAME_BARRIER, CardId::POWER_THROUGH};
+                support = {CardId::FEEL_NO_PAIN, CardId::SECOND_WIND, CardId::METALLICIZE};
+            } else {
+                group = 3;  // Strength + sustain (10%)
+                static constexpr std::array<std::array<CardId, 2>, 3> kPairs = {{
+                    {CardId::DEMON_FORM, CardId::REAPER},
+                    {CardId::SPOT_WEAKNESS, CardId::REAPER},
+                    {CardId::INFLAME, CardId::LIMIT_BREAK},
+                }};
+                const auto &pair = kPairs[rng() % kPairs.size()];
+                guaranteed.assign(pair.begin(), pair.end());
+                core = {CardId::INFLAME, CardId::SPOT_WEAKNESS, CardId::DEMON_FORM,
+                        CardId::LIMIT_BREAK, CardId::REAPER, CardId::FEED, CardId::OFFERING};
+                support = {CardId::SHRUG_IT_OFF, CardId::BATTLE_TRANCE, CardId::DISARM, CardId::SHOCKWAVE};
             }
         } else if (cc == CharacterClass::SILENT) {
             if (rng() & 1) {
@@ -412,21 +462,32 @@ struct VecEnv {
                     CardId::INNER_PEACE, CardId::FEAR_NO_EVIL, CardId::RUSHDOWN,
                     CardId::WALLOP, CardId::HALT, CardId::SCRAWL, CardId::EMPTY_MIND, CardId::PROTECT};
         }
-        std::shuffle(core.begin(), core.end(), rng);
         int added = 0;
-        const int coreCount = std::min(static_cast<int>(core.size()), support.empty() ? target : std::max(2, target - 1));
-        for (int k = 0; k < coreCount; ++k) {
-            state.deck.obtainRaw(Card(core[k]));
+        auto alreadyAdded = [&](CardId id) {
+            return std::find(guaranteed.begin(), guaranteed.end(), id) != guaranteed.end();
+        };
+        for (const CardId id : guaranteed) {
+            state.deck.obtainRaw(Card(id));
+            ++added;
+        }
+        std::shuffle(core.begin(), core.end(), rng);
+        const int coreTarget = support.empty() ? target : std::max(added, target - 1);
+        for (const CardId id : core) {
+            if (added >= coreTarget) break;
+            if (alreadyAdded(id)) continue;
+            state.deck.obtainRaw(Card(id));
             ++added;
         }
         if (!support.empty() && added < target) {
             std::shuffle(support.begin(), support.end(), rng);
-            for (int k = 0; k < static_cast<int>(support.size()) && added < target; ++k) {
-                state.deck.obtainRaw(Card(support[k]));
+            for (const CardId id : support) {
+                if (added >= target) break;
+                if (alreadyAdded(id)) continue;
+                state.deck.obtainRaw(Card(id));
                 ++added;
             }
         }
-        return added;
+        return {added, group};
     }
 
     static void addSafeBossRelics(GameContext &state, CharacterClass cc, int act, std::mt19937_64 &rng) {
@@ -624,8 +685,11 @@ struct VecEnv {
         const int maxExtra = act == 1 ? 11 : (act == 2 ? 20 : (act == 3 ? 28 : 32));
         const int extraCards = minExtra + static_cast<int>(rng() % (maxExtra - minExtra + 1));
         int seeded = 0;
+        std::int8_t synGroup = -1;
         if (useSynergy) {
-            seeded = addSynergyPack(state, chars[i], act, rng);
+            const auto res = addSynergyPack(state, chars[i], act, rng);
+            seeded = res.first;
+            synGroup = static_cast<std::int8_t>(res.second);
         }
         const int remaining = std::max(0, extraCards - seeded);
         const double rareProb = act >= 3 ? 0.15 : 0.10;
@@ -656,7 +720,8 @@ struct VecEnv {
         const double hpLow = act == 4 ? 0.60 : 0.55;
         state.curHp = std::max(1, static_cast<int>(state.maxHp * std::uniform_real_distribution<double>(hpLow, 1.0)(rng)));
         state.enterBattle(pickSyntheticEncounter(state, act, tier, asc, practiceBossChain, rng));
-        return envs[i].resetPractice(state, rng(), true, useSynergy ? 2 : 1, practiceBossChain);
+        return envs[i].resetPractice(state, rng(), true, useSynergy ? 2 : 1, practiceBossChain,
+                                     useSynergy ? synGroup : static_cast<std::int8_t>(-1));
     }
 
     bool startStratifiedPractice(int i, std::mt19937_64 &rng) {
@@ -876,8 +941,8 @@ struct VecEnv {
         std::fill(activePractice.begin(), activePractice.end(), nullptr);
         std::fill(finishedPractice.begin(), finishedPractice.end(), nullptr);
         for (int i = 0; i < n; ++i) {
-            envs[i].reset(seeds[i], asc, finalAct, chars[i], Env::randomStartCards(seeds[i], chars[i], startShare, startMax),
-                          Env::randomStartThin(seeds[i], startShare, thinShare));
+            const auto sc = Env::sampleStartCurriculum(seeds[i], chars[i], startShare, startMax, thinShare, synergyStartShare);
+            envs[i].reset(seeds[i], asc, finalAct, chars[i], sc.cards, sc.thin, sc.kind);
             envs[i].episode.seed = seeds[i];
             nextSeed[i] = seeds[i] + n;
             finished[i].clear();
@@ -915,9 +980,9 @@ struct VecEnv {
                     if (practiceBossFraction >= 0.0) finishedPractice[i] = std::move(activePractice[i]);
                     if (i < runSlots || !startPractice(i, nextSeed[i])) {
                         auto snapshot = std::move(e.combatStart);
-                        e.reset(nextSeed[i], asc, finalAct, chars[i],
-                                Env::randomStartCards(nextSeed[i], chars[i], startShare, startMax),
-                                Env::randomStartThin(nextSeed[i], startShare, thinShare));
+                        const auto sc = Env::sampleStartCurriculum(nextSeed[i], chars[i], startShare, startMax,
+                                                                   thinShare, synergyStartShare);
+                        e.reset(nextSeed[i], asc, finalAct, chars[i], sc.cards, sc.thin, sc.kind);
                         if (snapshot) e.combatStart = std::move(snapshot);
                     }
                     nextSeed[i] += n;
@@ -944,9 +1009,15 @@ struct VecEnv {
                 py::dict d;
                 if (e.practice) {
                     static constexpr const char *const srcNames[] = {"real", "random", "synergy", "bank"};
+                    static constexpr const char *const synNames[] = {"exhaust", "evolve", "barricade", "strength"};
                     d["practice"] = true;
                     d["synthetic"] = e.practiceSynthetic;
                     d["practice_source"] = srcNames[e.practiceSource < 4 ? e.practiceSource : 0];
+                    if (e.practiceSynergyGroup >= 0 && e.practiceSynergyGroup < 4) {
+                        d["synergy_group"] = synNames[e.practiceSynergyGroup];
+                    } else {
+                        d["synergy_group"] = py::none();
+                    }
                     d["seed"] = e.episode.seed;
                     d["source_seed"] = e.gc.seed;
                     d["won"] = e.won();
@@ -1149,10 +1220,11 @@ PYBIND11_MODULE(sts_env, m) {
         .def_property_readonly("steps", [](const Env &e) { return e.steps; });
 
     py::class_<VecEnv>(m, "VecEnv")
-        .def(py::init<int, int, int, std::int64_t, bool, bool, const py::object &, double, int, double, bool, int>(), py::arg("n"), py::arg("ascension"),
+        .def(py::init<int, int, int, std::int64_t, bool, bool, const py::object &, double, int, double, bool, int, double>(),
+             py::arg("n"), py::arg("ascension"),
              py::arg("threads") = 1, py::arg("max_steps") = 0, py::arg("final_act") = true, py::arg("record") = true,
              py::arg("characters") = py::none(), py::arg("start_share") = 0.0, py::arg("start_max") = 0, py::arg("thin_share") = 0.0,
-             py::arg("loop_cut") = false, py::arg("stall_turns") = 0)
+             py::arg("loop_cut") = false, py::arg("stall_turns") = 0, py::arg("synergy_start_share") = 0.0)
         .def("reset", &VecEnv::reset)
         .def("step", &VecEnv::step)
         .def("action_previews", &VecEnv::actionPreviews)
